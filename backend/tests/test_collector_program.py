@@ -1046,3 +1046,148 @@ def test_a_new_key_goes_in_with_the_setup(tmp_path):
     assert (settings.app_url, settings.key) == ("https://paddock.example.org", key)
     assert pc.app_problems({"url": "https://x.org", "key": key}) == []
     assert len(pc.app_problems({"url": "x.org", "key": "abc"})) == 2
+
+
+# The Real Penalty web filter
+
+ENTRY_PAGE = (
+    "<html><body><p>Entry List</p><table>"
+    "<tr><td>ID</td><td>Driver</td><td>Car</td><td>Team</td><td>Ping</td><td>Laps</td>"
+    "<td>Last</td><td>Best</td><td>Total</td><td>Guid</td></tr>"
+    "<tr><td>1</td><td>Bing</td><td>mx5</td><td>A</td><td>{p0}</td><td>3</td>"
+    "<td>--</td><td>--</td><td>--</td><td>76561190000000001</td></tr>"
+    "<tr><td>5</td><td>Vice</td><td>mx5</td><td>B</td><td>{p4}</td><td>3</td>"
+    "<td>--</td><td>--</td><td>--</td><td>76561190000000005</td></tr>"
+    "</table></body></html>"
+)
+
+
+def entry(p0="DC", p4="DC") -> str:
+    return ENTRY_PAGE.format(p0=p0, p4=p4)
+
+
+def test_dc_becomes_the_last_ping_only_for_a_car_that_drives():
+    live = pc.LiveCars()
+    live.connected(4, "76561190000000005")
+    pc.filter_entry_page(entry(p4="87"), live, 100.0)  # The filter keeps the last ping.
+    live.position(4, 100.0)
+    page, names = pc.filter_entry_page(entry(), live, 102.0)
+    assert names == ["Vice (car 4)"]
+    assert "<td>87</td>" in page
+    assert page.count("<td>DC</td>") == 1  # Car 0 sends no positions: its "DC" stays.
+    # No position for more than ALIVE_SECONDS: the car left, and the "DC" stays.
+    assert pc.filter_entry_page(entry(), live, 100.0 + pc.ALIVE_SECONDS + 1)[1] == []
+
+
+def test_dc_stays_when_another_driver_has_the_car():
+    live = pc.LiveCars()
+    live.connected(4, "76561190000000099")
+    live.position(4, 100.0)
+    page, names = pc.filter_entry_page(entry(), live, 100.5)
+    assert names == [] and page == entry()
+
+
+def test_the_listener_tells_the_filter_which_cars_drive(tmp_path):
+    live = pc.LiveCars()
+    listener = pc.EventListener(settings(tmp_path), pc.State(tmp_path / "s.sqlite3"), "run", live)
+    listener.handle(connection(car_id=4, guid="76561190000000005"), "127.0.0.1", now=100.0)
+    listener.handle(car_update(4, 1.0, 2.0, 0.5), "127.0.0.1", now=101.0)
+    assert live.alive(4, "76561190000000005", 102.0)
+    closed = bytes([pc.CONNECTION_CLOSED]) + connection(car_id=4)[1:]
+    listener.handle(closed, "127.0.0.1", now=103.0)
+    assert not live.alive(4, "76561190000000005", 103.5)
+
+
+def real_penalty_tree(tmp_path) -> tuple[Path, Path]:
+    preset = tmp_path / "presets" / "SERVER_01"
+    preset.mkdir(parents=True)
+    cfg = preset / "server_cfg.ini"
+    cfg.write_bytes(b"[SERVER]\r\nNAME=Liga\r\nHTTP_PORT=8081\r\nTRACK=magione\r\n")
+    folder = tmp_path / "realpenalty"
+    folder.mkdir()
+    exe = folder / "ac_penalty.exe"
+    exe.write_bytes(b"MZ")
+    (folder / "settings.ini").write_bytes(
+        f"[General]\r\nAC_SERVER_PATH=C:\ac\r\nAC_CFG_FILE={cfg}\r\nUDP_PORT=6969\r\n".encode(
+            "latin-1"
+        )
+    )
+    return exe, cfg
+
+
+def test_real_penalty_reads_a_copy_with_the_filter_port_and_gets_it_back(tmp_path):
+    exe, cfg = real_penalty_tree(tmp_path)
+    rp = exe.parent / "settings.ini"
+    setup = pc.point_real_penalty_at_filter(exe)
+    assert setup.upstream_port == 8081
+    text = rp.read_bytes().decode("latin-1")
+    assert "\r\n" in text
+    assert pc.ini_get(text.replace("\r\n", "\n"), "General", "AC_CFG_FILE") == str(setup.copy)
+    copy = setup.copy.read_text("utf-8")
+    assert "HTTP_PORT=47616" in copy and "TRACK=magione" in copy and "8081" not in copy
+    # A collector that stopped with no clean up (an update) left the copy. The source stays.
+    again = pc.point_real_penalty_at_filter(exe)
+    assert again.source == cfg and again.upstream_port == 8081
+    pc.restore_real_penalty(again)
+    text = rp.read_bytes().decode("latin-1").replace("\r\n", "\n")
+    assert pc.ini_get(text, "General", "AC_CFG_FILE") == str(cfg)
+    assert pc.ini_get(text, "General", "UDP_PORT") == "6969"
+
+
+def test_no_filter_without_the_positions(tmp_path):
+    exe, _cfg = real_penalty_tree(tmp_path)
+    s = settings(tmp_path)
+    s.realpenalty_exe = exe
+    assert pc.start_web_filter(s, tmp_path / "pages") is None
+    assert "paddock" not in (exe.parent / "settings.ini").read_text("latin-1")
+
+
+class FakeAcServer(BaseHTTPRequestHandler):
+    pages = {"/ENTRY": entry().encode("latin-1"), "/INFO": b'{"timeleft": 300}'}
+
+    def do_GET(self):  # noqa: N802
+        body = self.pages[self.path]
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+def test_the_filter_sends_the_pages_of_the_server_with_the_change(tmp_path):
+    import http.client
+
+    server = HTTPServer(("127.0.0.1", 0), FakeAcServer)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    exe, cfg = real_penalty_tree(tmp_path)
+    cfg.write_text(f"[SERVER]\nHTTP_PORT={server.server_port}\n")
+    live = pc.LiveCars()
+    live.position(4, time.time() + 60)  # The car drives during the whole test.
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    web_filter = pc.WebFilter(pc.point_real_penalty_at_filter(exe), live, tmp_path / "pages", port)
+    web_filter.start()
+    try:
+        link = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        link.request("GET", "/ENTRY")  # Real Penalty asks twice on one link.
+        page = link.getresponse().read().decode("latin-1")
+        link.request("GET", "/INFO")
+        info = link.getresponse().read()
+        link.close()
+        assert page.count("<td>DC</td>") == 1 and "<td>50</td>" in page
+        assert info == b'{"timeleft": 300}'
+        assert len(list((tmp_path / "pages").glob("entry-*.html"))) == 1
+        server.shutdown()
+        server.server_close()
+        link = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        link.request("GET", "/ENTRY")
+        assert link.getresponse().status == 502  # No server: an error status, not a broken link.
+        link.close()
+    finally:
+        web_filter.stop()
+    rp = (exe.parent / "settings.ini").read_text("latin-1").replace("\r\n", "\n")
+    assert pc.ini_get(rp, "General", "AC_CFG_FILE") == str(cfg)
