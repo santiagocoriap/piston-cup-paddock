@@ -31,6 +31,24 @@ Open "Iniciar Paddock" in place of Real Penalty. It starts Real Penalty in its o
 - The log is `collector.log`, next to `collector.ini`. A wrong `collector.ini` shows a message.
 - While it runs, an icon next to the Windows clock shows the state. A click on the icon opens a menu: "Configurar…" (the setup window, then the collector starts again), "Abrir registro", and "Salir".
 
+### The Real Penalty web filter
+
+Real Penalty 4.09.02 reads the AC server web page `/ENTRY` every few seconds. Sometimes that page shows "DC" (disconnected) for a driver who still drives. Real Penalty then closes the driver and the link to the driver's app. Real Penalty then adds the driver again with no app link and kicks the driver: "Client app not active". The kick happens again at each rejoin, until a new session starts.
+
+The collector stops this loop with a filter:
+
+1. Before it starts Real Penalty, the collector copies the server `server_cfg.ini` to `server_cfg.paddock.ini` in the Real Penalty folder. The copy has the port of the filter (`HTTP_PORT=47616`).
+2. It sets `AC_CFG_FILE` in the Real Penalty `settings.ini` to that copy.
+3. Real Penalty reads the web pages through the filter. The filter changes "DC" to a ping only while the server still sends the positions of that car. A driver who really leaves sends no positions, so the "DC" stays.
+4. When the collector stops, it sets `AC_CFG_FILE` back.
+
+Each change goes into `collector.log` as a warning ("the AC server showed DC for …"). The page goes into the folder `realpenalty-filter`, next to `collector.ini`.
+
+- The filter needs the live data (`udp_port` and `request_positions`). Without it, the collector does not change Real Penalty.
+- Start Real Penalty with "Iniciar Paddock". A Real Penalty that you start by hand while the collector runs also uses the filter.
+- If you click "Salir" during a race, Real Penalty gets no web pages until its next start. Its other checks continue.
+- To turn the filter off, set `realpenalty_filter = false` in `collector.ini`.
+
 ### Health
 
 Every 5 minutes, the collector tells the app its version, the files that wait to go, and its last warning or error. The championship page shows them in "Salud". If a race has no result file 3 hours after its start, the results admins get an alert.

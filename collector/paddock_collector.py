@@ -59,7 +59,7 @@ from pathlib import Path
 
 log = logging.getLogger("paddock_collector")
 
-VERSION = "1.8.0"
+VERSION = "1.9.0"
 UPDATE_SECONDS = 24 * 3600
 SHORTCUT_NAME = "Iniciar Paddock.lnk"
 # Only one collector runs on a PC: the second one cannot take this local port, and it stops.
@@ -114,6 +114,8 @@ class Settings:
     open_slots: int = 10
     # ac_penalty.exe. The collector starts it, when it does not run yet. Empty: not started.
     realpenalty_exe: Path | None = None
+    # The web filter between Real Penalty and the AC server (see "The Real Penalty web filter").
+    realpenalty_filter: bool = True
     # The collector stops this many minutes after the AC server stops. 0: it never stops.
     stop_after_minutes: int = 15
     # collector.ini. A push to another preset saves the new preset there.
@@ -143,6 +145,7 @@ class Settings:
             write_server_config=collector.getboolean("write_server_config", False),
             open_slots=max(0, collector.getint("open_slots", 10)),
             realpenalty_exe=folder(server.get("realpenalty_exe", "")),
+            realpenalty_filter=collector.getboolean("realpenalty_filter", True),
             stop_after_minutes=max(0, collector.getint("stop_after_minutes", 15)),
             config_path=path,
             penalty_dir=folder(server.get("realpenalty_logs_dir", "")),
@@ -974,13 +977,7 @@ def relay_through_real_penalty(realpenalty_exe: Path) -> Path | None:
     path = realpenalty_exe.parent / "settings.ini"
     if not path.is_file():
         return None
-    raw = path.read_bytes()
-    try:
-        text, encoding = raw.decode("utf-8-sig"), "utf-8"
-    except UnicodeDecodeError:
-        text, encoding = raw.decode("latin-1"), "latin-1"
-    newline = "\r\n" if "\r\n" in text else "\n"
-    text = text.replace("\r\n", "\n")
+    raw, text, encoding, newline = read_rp_settings(path)
     address = f"127.0.0.1:{RELAY_EVENTS}"
     plugins = ini_get(text, "Plugins_Relay", "OTHER_UDP_PLUGIN") or ""
     if address in plugins:
@@ -993,6 +990,347 @@ def relay_through_real_penalty(realpenalty_exe: Path) -> Path | None:
         backup.write_bytes(raw)
     path.write_bytes(text.replace("\n", newline).encode(encoding))
     return path
+
+
+def read_rp_settings(path: Path) -> tuple[bytes, str, str, str]:
+    """The Real Penalty settings.ini: the bytes, the text with "\\n" line ends, the encoding,
+    and the line end of the file."""
+    raw = path.read_bytes()
+    try:
+        text, encoding = raw.decode("utf-8-sig"), "utf-8"
+    except UnicodeDecodeError:
+        text, encoding = raw.decode("latin-1"), "latin-1"
+    newline = "\r\n" if "\r\n" in text else "\n"
+    return raw, text.replace("\r\n", "\n"), encoding, newline
+
+
+# The Real Penalty web filter
+#
+# Real Penalty 4.09.02 reads the web page /ENTRY of the AC server every few seconds. The page
+# shows "DC" (disconnected) in the Ping column of each empty slot. Sometimes the AC server also
+# shows "DC" for a driver who still drives. After 10 seconds, Real Penalty then closes that
+# driver and the link to the app of the driver. The plugin messages of the server still show the
+# car, so Real Penalty adds the driver again with no app link, and it kicks the driver at once:
+# "Client app not active". This repeats at each rejoin until a new session starts.
+#
+# The filter sits between Real Penalty and the web port of the AC server. Real Penalty reads the
+# port from the server_cfg.ini of its AC_CFG_FILE setting, so the collector points that setting
+# at a copy of the file with the port of the filter. The filter sends each page on with no
+# change, with one exception: "DC" becomes a ping while the server still sends the positions of
+# that car. A driver who really leaves sends no positions, so the "DC" stays.
+WEB_FILTER_PORT = 47616
+ALIVE_SECONDS = 5.0  # The positions come every 200 ms. 5 seconds with none: the car is gone.
+FILTER_COPY = "server_cfg.paddock.ini"
+FILTER_SOURCE_MARK = "; Paddock source = "
+FILTER_PAGES = "realpenalty-filter"  # The pages with a changed "DC", to find the cause later.
+MAX_FILTER_PAGES = 200
+FILTER_PAGE_SECONDS = 30
+FILTER_WARNING_SECONDS = 60
+DEFAULT_PING = "50"
+ROW = re.compile(r"<tr>(.*?)</tr>", re.S | re.I)
+CELL = re.compile(r"<td>(.*?)</td>", re.S | re.I)
+
+
+class LiveCars:
+    """The time of the last position of each car, from the server events. Two threads use it:
+    the UDP listener writes, the web filter reads."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._seen: dict[int, float] = {}
+        self._guid: dict[int, str] = {}
+        self._ping: dict[int, str] = {}
+
+    def position(self, car_id: int, now: float) -> None:
+        with self._lock:
+            self._seen[car_id] = now
+
+    def connected(self, car_id: int, guid: str) -> None:
+        with self._lock:
+            self._guid[car_id] = guid
+            self._seen.pop(car_id, None)  # The positions of the old driver do not count.
+
+    def closed(self, car_id: int) -> None:
+        with self._lock:
+            self._seen.pop(car_id, None)
+            self._guid.pop(car_id, None)
+
+    def alive(self, car_id: int, guid: str, now: float) -> bool:
+        """True when the server sent a position of the car in the last ALIVE_SECONDS, and the
+        page shows the same driver as the last connection of the car."""
+        with self._lock:
+            seen, known = self._seen.get(car_id), self._guid.get(car_id)
+        if seen is None or now - seen > ALIVE_SECONDS:
+            return False
+        return not (known and guid and known != guid)
+
+    def remember_ping(self, car_id: int, ping: str) -> None:
+        if ping.isdigit():
+            with self._lock:
+                self._ping[car_id] = ping
+
+    def last_ping(self, car_id: int) -> str:
+        with self._lock:
+            return self._ping.get(car_id, DEFAULT_PING)
+
+
+LIVE_CARS = LiveCars()
+
+
+def filter_entry_page(page: str, live: LiveCars, now: float) -> tuple[str, list[str]]:
+    """The /ENTRY page with "DC" changed to a ping for each car that still sends positions.
+    Gives the page and the names of the changed drivers. The ID of a row is the car number + 1."""
+    rows = list(ROW.finditer(page))
+    if not rows:
+        return page, []
+    header = [cell.strip().lower() for cell in CELL.findall(rows[0].group(1))]
+    if "id" not in header or "ping" not in header:
+        return page, []
+    id_col, ping_col = header.index("id"), header.index("ping")
+    guid_col = header.index("guid") if "guid" in header else None
+    name_col = header.index("driver") if "driver" in header else None
+    changes: list[tuple[int, int, str]] = []
+    names: list[str] = []
+    for row in rows[1:]:
+        cells = list(CELL.finditer(row.group(1)))
+        if len(cells) <= max(id_col, ping_col):
+            continue
+        try:
+            car_id = int(cells[id_col].group(1).strip()) - 1
+        except ValueError:
+            continue
+
+        def text(col: int | None, cells=cells) -> str:
+            return cells[col].group(1).strip() if col is not None and col < len(cells) else ""
+
+        ping = text(ping_col)
+        if ping != "DC":
+            live.remember_ping(car_id, ping)
+            continue
+        if not live.alive(car_id, text(guid_col), now):
+            continue
+        start = row.start(1) + cells[ping_col].start(1)
+        end = row.start(1) + cells[ping_col].end(1)
+        changes.append((start, end, live.last_ping(car_id)))
+        names.append(f"{text(name_col) or '?'} (car {car_id})")
+    for start, end, value in reversed(changes):
+        page = page[:start] + value + page[end:]
+    return page, names
+
+
+def copy_source(copy: Path) -> Path | None:
+    """The server_cfg.ini that a filter copy came from, from its first lines."""
+    text, _ = read_text(copy)
+    for line in text.split("\n")[:5]:
+        if line.startswith(FILTER_SOURCE_MARK):
+            return Path(line[len(FILTER_SOURCE_MARK) :].strip())
+    return None
+
+
+def write_filter_copy(source: Path, copy: Path) -> int:
+    """Copy server_cfg.ini with the port of the filter. Gives the web port of the AC server."""
+    text, newline = read_text(source)
+    port = int(ini_get(text, "SERVER", "HTTP_PORT") or "0")
+    if not 0 < port < 65536 or port == WEB_FILTER_PORT:
+        raise ValueError(f"No usable HTTP_PORT in {source}")
+    head = (
+        "; A copy for Real Penalty, made by the Paddock collector. Do not change it.\n"
+        f"{FILTER_SOURCE_MARK}{source}\n"
+    )
+    write_text(copy, head + ini_set(text, "SERVER", "HTTP_PORT", WEB_FILTER_PORT), newline)
+    return port
+
+
+@dataclass
+class FilterSetup:
+    settings_ini: Path  # The Real Penalty settings.ini.
+    source: Path  # The server_cfg.ini of the AC server.
+    copy: Path  # The copy that Real Penalty reads.
+    upstream_port: int  # The web port of the AC server.
+
+
+def point_real_penalty_at_filter(realpenalty_exe: Path) -> FilterSetup | None:
+    """Make the copy of server_cfg.ini and point AC_CFG_FILE of Real Penalty at it. None when
+    the Real Penalty settings do not give a server_cfg.ini."""
+    path = realpenalty_exe.parent / "settings.ini"
+    if not path.is_file():
+        return None
+    _raw, text, encoding, newline = read_rp_settings(path)
+    copy = realpenalty_exe.parent / FILTER_COPY
+    value = (ini_get(text, "General", "AC_CFG_FILE") or "").strip()
+    source: Path | None = Path(value) if value else None
+    if source is not None and source.name.lower() == FILTER_COPY:
+        # A collector that did not stop well (for example, an update) left the copy in place.
+        source = copy_source(source)
+    if source is None or not source.is_file():
+        log.warning("Real Penalty web filter: no server_cfg.ini in AC_CFG_FILE of %s", path)
+        return None
+    upstream = write_filter_copy(source, copy)
+    text = ini_set(text, "General", "AC_CFG_FILE", copy)
+    path.write_bytes(text.replace("\n", newline).encode(encoding))
+    return FilterSetup(path, source, copy, upstream)
+
+
+def restore_real_penalty(setup: FilterSetup) -> None:
+    """Point AC_CFG_FILE of Real Penalty at the server_cfg.ini of the server again."""
+    _raw, text, encoding, newline = read_rp_settings(setup.settings_ini)
+    if (ini_get(text, "General", "AC_CFG_FILE") or "").strip() != str(setup.copy):
+        return  # Someone changed the setting. It stays.
+    text = ini_set(text, "General", "AC_CFG_FILE", setup.source)
+    setup.settings_ini.write_bytes(text.replace("\n", newline).encode(encoding))
+
+
+class WebFilter:
+    """The local web server between Real Penalty and the AC server. Each request goes to the AC
+    server. A connection error gets one more try: Real Penalty then sees an error status in
+    place of a broken connection."""
+
+    def __init__(
+        self, setup: FilterSetup, live: LiveCars, pages: Path, port: int = WEB_FILTER_PORT
+    ):
+        self.setup = setup
+        self.live = live
+        self.pages = pages
+        self.port = port
+        self.server = None
+        self.copied = setup.source.stat().st_mtime
+        self.last_page = 0.0
+        self.warned: dict[str, float] = {}
+        self.lock = threading.Lock()
+
+    def fetch(self, path: str) -> tuple[int, str, bytes]:
+        import http.client
+
+        error: Exception | None = None
+        for _ in range(2):
+            connection = http.client.HTTPConnection(
+                "127.0.0.1", self.setup.upstream_port, timeout=5
+            )
+            try:
+                connection.request("GET", path)
+                response = connection.getresponse()
+                body = response.read()
+                return response.status, response.getheader("Content-Type") or "text/html", body
+            except (OSError, http.client.HTTPException) as failed:
+                error = failed
+            finally:
+                connection.close()
+        log.info("Real Penalty web filter: no answer from the AC server for %s: %s", path, error)
+        return 502, "text/plain", b"No answer from the AC server"
+
+    def answer(self, path: str, now: float | None = None) -> tuple[int, str, bytes]:
+        self.follow_source()
+        status, kind, body = self.fetch(path)
+        if status != 200 or not path.upper().startswith("/ENTRY"):
+            return status, kind, body
+        now = time.time() if now is None else now
+        page, names = filter_entry_page(body.decode("latin-1"), self.live, now)
+        if names:
+            self.report(names, body, now)
+        return status, kind, page.encode("latin-1")
+
+    def report(self, names: list[str], original: bytes, now: float) -> None:
+        with self.lock:
+            for name in names:
+                if now - self.warned.get(name, 0.0) >= FILTER_WARNING_SECONDS:
+                    self.warned[name] = now
+                    log.warning(
+                        "Real Penalty web filter: the AC server showed DC for %s, but the car "
+                        "still drives. Real Penalty got a ping.",
+                        name,
+                    )
+            if now - self.last_page < FILTER_PAGE_SECONDS:
+                return
+            self.last_page = now
+        try:
+            self.pages.mkdir(parents=True, exist_ok=True)
+            if len(list(self.pages.glob("entry-*.html"))) < MAX_FILTER_PAGES:
+                stamp = datetime.fromtimestamp(now).strftime("%Y%m%d-%H%M%S")
+                (self.pages / f"entry-{stamp}.html").write_bytes(original)
+        except OSError:
+            log.exception("Real Penalty web filter: cannot save the page")
+
+    def follow_source(self) -> None:
+        """Content Manager can write server_cfg.ini again. The copy follows it."""
+        try:
+            changed = self.setup.source.stat().st_mtime
+            if changed != self.copied:
+                self.setup.upstream_port = write_filter_copy(self.setup.source, self.setup.copy)
+                self.copied = changed
+        except (OSError, ValueError):
+            log.exception("Real Penalty web filter: cannot copy %s", self.setup.source)
+
+    def start(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        web_filter = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"  # Real Penalty can send two requests on one link.
+
+            def do_GET(self) -> None:  # noqa: N802 (the name comes from http.server)
+                if self.client_address[0] not in LOCAL_ADDRESSES:
+                    self.send_error(403)
+                    return
+                status, kind, body = web_filter.answer(self.path)
+                self.send_response(status)
+                self.send_header("Content-Type", kind)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args) -> None:  # noqa: A002
+                pass  # Real Penalty asks every few seconds. The log stays short.
+
+        class Server(ThreadingHTTPServer):
+            def handle_error(self, request, client_address) -> None:
+                # Real Penalty can close its link at any time, for example when it stops. The
+                # Windows program has no console for the default message.
+                log.debug("Real Penalty web filter: a link closed", exc_info=True)
+
+        self.server = Server(("127.0.0.1", self.port), Handler)
+        self.server.daemon_threads = True
+        threading.Thread(target=self.server.serve_forever, daemon=True, name="web-filter").start()
+        log.info(
+            "Real Penalty web filter on 127.0.0.1:%s for the AC server port %s",
+            self.port,
+            self.setup.upstream_port,
+        )
+
+    def stop(self) -> None:
+        if self.server is not None:
+            self.server.shutdown()
+            self.server.server_close()
+        try:
+            restore_real_penalty(self.setup)
+        except OSError:
+            log.exception("Real Penalty web filter: cannot restore %s", self.setup.settings_ini)
+
+
+def start_web_filter(settings: Settings, pages: Path) -> WebFilter | None:
+    """Start the filter before Real Penalty. It needs the positions of the cars."""
+    exe = settings.realpenalty_exe
+    if not (
+        settings.realpenalty_filter and exe and settings.udp_port and settings.request_positions
+    ):
+        return None
+    try:
+        setup = point_real_penalty_at_filter(exe)
+        if setup is None:
+            return None
+        web_filter = WebFilter(setup, LIVE_CARS, pages)
+    except (OSError, ValueError):
+        log.exception("Real Penalty web filter: cannot set it up")
+        return None
+    try:
+        web_filter.start()
+    except OSError:
+        log.exception("Real Penalty web filter: the port %s is in use", WEB_FILTER_PORT)
+        restore_real_penalty(setup)
+        return None
+    if process_running(exe.name):
+        log.info("Real Penalty already runs. It uses the filter after its next start.")
+    return web_filter
 
 
 def app_problems(app: dict[str, str]) -> list[str]:
@@ -1834,11 +2172,12 @@ class EventListener(threading.Thread):
     """Listens as a Content Manager extra plugin. With request_positions on, it asks the
     server for car positions at each new session. It sends nothing else."""
 
-    def __init__(self, settings: Settings, state: State, run_id: str):
+    def __init__(self, settings: Settings, state: State, run_id: str, live: LiveCars | None = None):
         super().__init__(daemon=True, name="udp")
         self.settings = settings
         self.state = state
         self.run_id = run_id
+        self.live = LIVE_CARS if live is None else live  # For the Real Penalty web filter.
         self.seq = 0
         self.drivers: dict[int, dict] = {}
         self.sock: socket.socket | None = None
@@ -1894,8 +2233,13 @@ class EventListener(threading.Thread):
             return None
         now = time.time() if now is None else now
         if event["kind"] == "car_update":
+            self.live.position(event["data"]["car_id"], now)
             self.add_position(event["data"], now)
             return event
+        if event["kind"] == "connected":
+            self.live.connected(event["data"]["car_id"], event["data"]["guid"])
+        elif event["kind"] == "disconnected":
+            self.live.closed(event["data"]["car_id"])
         if event["kind"] in ("session_started", "session_ended"):
             self.flush_positions()
         if event["kind"] == "session_started":
@@ -2062,17 +2406,22 @@ def main() -> None:
             say(str(json.loads(response.read())))
         return
     # The shortcut "Iniciar Paddock" also starts Real Penalty, also when a collector already runs.
-    start_real_penalty(settings)
+    # The collector that runs already has the web filter.
     if not one_instance():
+        start_real_penalty(settings)
         say("El colector ya está corriendo. Su ícono está al lado del reloj de Windows.")
         return
     log.info("Paddock collector %s", VERSION)
+    web_filter = start_web_filter(settings, config.parent / FILTER_PAGES)
+    start_real_penalty(settings)  # After the filter: Real Penalty reads its settings at start.
     if os.name == "nt":
         Tray(config).start()
     try:
         run(settings)
     finally:
         STOP.set()  # The icon goes away.
+        if web_filter is not None:
+            web_filter.stop()
         release_instance()
     if AGAIN.is_set():
         time.sleep(1.5)  # The icon thread removes the old icon.
