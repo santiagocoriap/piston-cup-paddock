@@ -61,7 +61,7 @@ from pathlib import Path
 
 log = logging.getLogger("paddock_collector")
 
-VERSION = "1.10.0"
+VERSION = "1.10.1"
 UPDATE_SECONDS = 24 * 3600
 SHORTCUT_NAME = "Iniciar Paddock.lnk"
 # Only one collector runs on a PC: the second one cannot take this local port, and it stops.
@@ -2371,12 +2371,17 @@ class EventListener(threading.Thread):
 RED_FLAG = "BANDERA ROJA"  # paddock.lua looks for chat messages that start with this text.
 RESTART_UPLOAD_WAIT = 5.0  # Extra seconds for the upload of the restart, after the countdown.
 CHAT_AT = {10, 5, 3, 2, 1}  # The countdown seconds with a chat message. The script counts down.
+# A Steam name can hold any text, also " - Cause: jump". So each pattern starts at the time stamp of
+# the line, and the name is greedy: the last " - GUID: " of the line is the real one, and the
+# fields after it come from Real Penalty. The name and the GUID then come from the server events.
+LOG_START = r"^\d{4}-\d\d-\d\d [\d:.]+: "
 NEW_PENALTY = re.compile(
-    r"New penalty - Car ID: (\d+) - Name: (.*?) - GUID: (\d*) - Penalty: .*? - Cause: (\w+)"
+    LOG_START + r"New penalty - Car ID: (\d+) - Name: (.*) - GUID: (\d*) - Penalty: "
+    r"[A-Za-z0-9 &]+ - Cause: (\w+) - Other: "
 )
 JUMP_DSQ = re.compile(
-    r"(?:DSQ|Set disqualified) - (?:Rolling )?Jump Start - "
-    r"Car ID: (\d+) - Name: (.*?) - GUID: (\d*)"
+    LOG_START + r"(?:DSQ|Set disqualified) - (?:Rolling )?Jump Start - "
+    r"Car ID: (\d+) - Name: (.*) - GUID: (\d*) ---- speed: [\d.]+(?: - distance: [\d.]+)?\s*$"
 )
 PENALTY_CAUSES = {"cutting": "cut", "jump": "false_start"}
 CAUSE_TEXT = {
@@ -2423,8 +2428,9 @@ class AutoRestarter:
     """Watches the first lap of each race start. A trigger starts the countdown and the
     restart. store, send, and upload come from the event listener and the main loop."""
 
-    def __init__(self, settings: Settings, store, send, upload, sleep=None):
+    def __init__(self, settings: Settings, store, send, upload, sleep=None, drivers=None):
         self.settings = settings
+        self.drivers = {} if drivers is None else drivers  # car ID -> the driver, from the events
         self.store = store  # store(kind, data, now)
         self.send = send  # send(packet) -> bool
         self.upload = upload  # upload() -> bool
@@ -2488,7 +2494,12 @@ class AutoRestarter:
 
     def on_penalty_line(self, line: str, now: float) -> bool:
         trigger = penalty_trigger(line)
-        return trigger is not None and self.trigger(trigger, now)
+        if trigger is None:
+            return False
+        driver = self.drivers.get(trigger["car_id"])
+        if driver:  # The server knows the driver of the car. The log text is only a name.
+            trigger.update(guid=driver.get("guid", ""), name=driver.get("name", ""))
+        return self.trigger(trigger, now)
 
     def trigger(self, trigger: dict, now: float) -> bool:
         """Start the countdown, when automatic restarts are on and the first lap runs."""
@@ -2622,6 +2633,7 @@ def run(settings: Settings) -> None:
             store=listener.store,
             send=listener.send_to_server,
             upload=lambda: upload_pending(app, state),
+            drivers=listener.drivers,
         )
         listener.start()
         if settings.penalty_dir:

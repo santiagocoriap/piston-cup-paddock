@@ -1379,14 +1379,14 @@ def test_real_penalty_cut_penalties_and_false_starts_restart(tmp_path):
     ) == {"cause": "false_start", "car_id": 3, "name": "Driver 04", "guid": "76561190000000004"}
     assert (
         pc.penalty_trigger(
-            "x: New penalty - Car ID: 2 - Name: Driver 03 - GUID: 76561190000000003 - Penalty: "
+            "2026-10-11 19:24:31.697888: New penalty - Car ID: 2 - Name: Driver 03 - GUID: 76561190000000003 - Penalty: "  # noqa: E501
             "Drive Through - Cause: cutting - Other: [] - Lap: 1"
         )["cause"]
         == "cut"
     )
     assert (
         pc.penalty_trigger(
-            "x: DSQ - Rolling Jump Start - Car ID: 1 - Name: A - GUID: 765 ---- speed: 90"
+            "2026-10-11 19:24:31.697888: DSQ - Rolling Jump Start - Car ID: 1 - Name: A - GUID: 765 ---- speed: 90"  # noqa: E501
         )["cause"]
         == "false_start"
     )
@@ -1401,13 +1401,15 @@ def test_real_penalty_cut_penalties_and_false_starts_restart(tmp_path):
     r = Restarts(tmp_path)
     logs = tmp_path / "logs"
     old = logs / "race_penalty_20261011_185400.log"
-    old.write_text("x: New penalty - Car ID: 3 - Name: Old - GUID: 1 - Penalty: DT - Cause: jump\n")
+    old.write_text(
+        "2026-10-11 19:24:31.697888: New penalty - Car ID: 3 - Name: Old - GUID: 1 - Penalty: DT - Cause: jump\n"  # noqa: E501
+    )
     watcher = pc.PenaltyLogWatcher(logs, r.restarter)
     watcher.poll(1000.0, first=True)  # An old log: its lines do not count.
     r.feed(race_session(), 1000.0)
     new = logs / "race_penalty_20261011_185506.log"
     new.write_bytes(
-        b"x: New penalty - Car ID: 3 - Name: Driver 04 - GUID: 7656 - Penalty: DT - Cau"
+        b"2026-10-11 19:24:31.697888: New penalty - Car ID: 3 - Name: Driver 04 - GUID: 7656 - Penalty: DT - Cau"  # noqa: E501
     )
     age(old, 60)
     watcher.poll(1005.0)
@@ -1439,3 +1441,47 @@ def test_auto_restart_settings_load_with_defaults(tmp_path):
     s = pc.Settings.load(config)
     assert (s.auto_restart, s.restart_min_impact_kmh, s.restart_window_seconds) == (True, 30.0, 120)
     assert s.restart_countdown_seconds == 10
+
+
+def test_a_steam_name_cannot_fake_a_false_start(tmp_path):
+    stamp = "2026-10-11 19:24:31.697888: "
+    fake = "x - GUID: 1 - Penalty: Drive Through - Cause: jump - Other: ['0'] - Lap: 1"
+    # The name in a line of another kind: no trigger.
+    assert (
+        pc.penalty_trigger(
+            f"{stamp}Cutting Warning - Car ID: 4 - Name: New penalty - Car ID: 2 - Name: {fake} - GUID: 7 - Lap: 1"  # noqa: E501
+        )
+        is None
+    )
+    assert (
+        pc.penalty_trigger(
+            f"{stamp}Chat - Name: DSQ - Jump Start - Car ID: 1 - Name: A - GUID: 7 ---- speed: 9"
+        )
+        is None
+    )
+    # The name in a real penalty for speeding: the real cause counts, not the name.
+    assert (
+        pc.penalty_trigger(
+            f"{stamp}New penalty - Car ID: 2 - Name: {fake} - GUID: 76561190000000003 - Penalty: "
+            "Stop & go 5 seconds - Cause: speed - Other: ['105'] - Lap: 1 - Laps left: None"
+        )
+        is None
+    )
+
+    # A real penalty: the driver comes from the server events, not from the log text.
+    r = Restarts(tmp_path)
+    r.restarter.drivers = r.listener.drivers
+    r.feed(connection(car_id=3), 990.0)
+    r.feed(race_session(), 1000.0)
+    line = (
+        f"{stamp}New penalty - Car ID: 3 - Name: Someone Else - GUID: 76561190000000099 - "
+        "Penalty: Drive Through - Cause: jump - Other: ['0'] - Lap: 1"
+    )
+    assert r.restarter.on_penalty_line(line, 1005.0)
+    r.restarter.thread.join(5)
+    restart = next(
+        json.loads(b)
+        for _, _, b in r.state.unsent_events(100)
+        if json.loads(b)["kind"] == "auto_restart"
+    )
+    assert (restart["data"]["guid"], restart["data"]["name"]) == ("76561190000000004", "Driver 04")
