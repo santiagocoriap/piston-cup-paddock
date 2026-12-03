@@ -37,6 +37,24 @@ local retryAt = 0
 local status = 'Paddock: conectando'
 local label = ''
 
+-- The red flag of an automatic restart. The server collector sends chat messages such as
+-- "BANDERA ROJA: reinicio en 10 s. choque entre autos: Driver 04". The script shows a red flag
+-- with the countdown. "BANDERA ROJA: reinicio cancelado" and a new session remove it.
+local RED_FLAG = 'BANDERA ROJA: '
+local redFlagLeft = 0 -- seconds; 0: no red flag
+local redFlagCause = ''
+
+local function onChat(message)
+  if type(message) ~= 'string' or message:sub(1, #RED_FLAG) ~= RED_FLAG then return end
+  local seconds, cause = message:match('reinicio en (%d+) s%. ?(.*)$')
+  if seconds then
+    redFlagLeft = tonumber(seconds) or 0
+    redFlagCause = cause or ''
+  elseif message:find('reinicio cancelado', 1, true) then
+    redFlagLeft = 0
+  end
+end
+
 local function setStatus(text)
   status = 'Paddock: ' .. text
 end
@@ -112,7 +130,11 @@ local function vehicleRow()
 end
 
 askNow()
+if ac.onChatMessage then
+  ac.onChatMessage(function(message) onChat(message) end)
+end
 ac.onSessionStart(function()
+  redFlagLeft = 0
   samples = {}
   vehicle = {}
   lastSamples = {}
@@ -157,6 +179,7 @@ ac.onLapCompleted(0, function(carIndex, lapTime, valid, cuts, lapCount)
 end)
 
 function script.update(dt)
+  if redFlagLeft > 0 then redFlagLeft = math.max(0, redFlagLeft - dt) end
   -- The lap timer runs until the car crosses the line, also through a crash and a pit stop:
   -- that is one long lap. When the timer goes back, AC starts a new lap. If the lap-completed
   -- event comes next, it uses these samples. Otherwise (for example a return to the pits in
@@ -200,6 +223,21 @@ function script.update(dt)
   pump()
 end
 
+local function drawRedFlag()
+  local width, height = 560, 132
+  local left = (sim.windowWidth - width) / 2
+  local top = 80
+  ui.drawRectFilled(vec2(left, top), vec2(left + width, top + height), rgbm(0.75, 0, 0, 0.92), 8)
+  ui.drawRect(vec2(left, top), vec2(left + width, top + height), rgbm(1, 1, 1, 0.9), 8, nil, 2)
+  ui.dwriteDrawText('BANDERA ROJA', 34, vec2(left + 24, top + 12), rgbm(1, 1, 1, 1))
+  ui.dwriteDrawText('Reinicio en ' .. tostring(math.ceil(redFlagLeft)) .. ' s', 26,
+    vec2(left + 24, top + 56), rgbm(1, 1, 1, 1))
+  if redFlagCause ~= '' then
+    ui.dwriteDrawText(redFlagCause, 16, vec2(left + 24, top + 96), rgbm(1, 1, 1, 0.85))
+  end
+end
+
 function script.drawUI()
   ui.dwriteDrawText(status, 13, vec2(16, sim.windowHeight - 28), rgbm(1, 1, 1, 0.6))
+  if redFlagLeft > 0 then pcall(drawRedFlag) end
 end

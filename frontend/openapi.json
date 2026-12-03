@@ -14856,6 +14856,58 @@
         "title": "AttemptOut",
         "type": "object"
       },
+      "AutoTriggerOut": {
+        "description": "What started an automatic restart of the server collector.",
+        "properties": {
+          "cause": {
+            "title": "Cause",
+            "type": "string"
+          },
+          "driver_name": {
+            "title": "Driver Name",
+            "type": "string"
+          },
+          "other_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Other Name"
+          },
+          "speed_kmh": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Speed Kmh"
+          },
+          "seconds_after_start": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Seconds After Start"
+          }
+        },
+        "required": [
+          "cause",
+          "driver_name"
+        ],
+        "title": "AutoTriggerOut",
+        "type": "object"
+      },
       "CausedOut": {
         "properties": {
           "entry_id": {
@@ -15063,6 +15115,16 @@
             },
             "title": "Suggested",
             "type": "array"
+          },
+          "automatic": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/AutoTriggerOut"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [

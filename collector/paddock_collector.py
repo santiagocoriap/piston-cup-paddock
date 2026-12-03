@@ -9,8 +9,10 @@ Safety rules:
   the race setup that an admin sends from the app ("Enviar al servidor") into the Content
   Manager preset. It writes only while the AC server is stopped, it keeps a copy of the old
   files first, and it changes only its own keys. It never starts or stops the server.
-- It sends one packet to the AC server only when request_positions is on: the request for
-  car positions (REALTIMEPOS_INTERVAL). It never sends any other command.
+- It sends packets to the AC server for two things only. With request_positions on: the request
+  for car positions (REALTIMEPOS_INTERVAL). With auto_restart on: the chat messages of the red
+  flag and the restart of the race session, after a crash, a cut penalty, or a false start in
+  the first lap of a race (see "Automatic restarts"). It never sends any other command.
 - It keeps a copy of each file and each event in its own spool folder first. An app outage
   only delays the upload. The game server never waits for the collector.
 - It accepts UDP packets only from this computer (127.0.0.1 or ::1).
@@ -22,8 +24,8 @@ The Windows program (paddock-collector.exe, built by GitHub Actions) also has:
     --install     show the setup window, then put the shortcut "Iniciar Paddock" on the desktop
     --setup       show the setup window only (the folders of the AC server)
     --uninstall   remove the shortcut
-While it runs, an icon next to the Windows clock shows the state. Its menu has "Configurar…",
-"Abrir registro", and "Salir".
+While it runs, an icon next to the Windows clock shows the state. Its menu has "Reinicio
+automático" (on or off), "Configurar…", "Abrir registro", and "Salir".
 The admin uses the shortcut before a race, in place of Real Penalty: the collector starts Real
 Penalty (realpenalty_exe in collector.ini) and itself. The collector stops by itself after the AC
 server stops. It never starts with Windows. At each start, it asks the app for a new version.
@@ -59,7 +61,7 @@ from pathlib import Path
 
 log = logging.getLogger("paddock_collector")
 
-VERSION = "1.9.0"
+VERSION = "1.10.0"
 UPDATE_SECONDS = 24 * 3600
 SHORTCUT_NAME = "Iniciar Paddock.lnk"
 # Only one collector runs on a PC: the second one cannot take this local port, and it stops.
@@ -82,6 +84,9 @@ CLIENT_EVENT = 130
 CE_COLLISION_WITH_CAR = 10
 CE_COLLISION_WITH_ENV = 11
 REALTIMEPOS_INTERVAL = 200
+BROADCAST_CHAT = 203
+RESTART_SESSION = 208
+RACE = 3  # The session type of a race in NEW_SESSION.
 POSITION_CHUNK_SECONDS = 5
 
 
@@ -118,6 +123,11 @@ class Settings:
     realpenalty_filter: bool = True
     # The collector stops this many minutes after the AC server stops. 0: it never stops.
     stop_after_minutes: int = 15
+    # Automatic restarts (see "Automatic restarts"). The tray menu can turn them on and off.
+    auto_restart: bool = True
+    restart_min_impact_kmh: float = 30.0
+    restart_window_seconds: int = 120
+    restart_countdown_seconds: int = 10
     # collector.ini. A push to another preset saves the new preset there.
     config_path: Path | None = None
 
@@ -147,6 +157,12 @@ class Settings:
             realpenalty_exe=folder(server.get("realpenalty_exe", "")),
             realpenalty_filter=collector.getboolean("realpenalty_filter", True),
             stop_after_minutes=max(0, collector.getint("stop_after_minutes", 15)),
+            auto_restart=collector.getboolean("auto_restart", True),
+            restart_min_impact_kmh=max(0.0, collector.getfloat("restart_min_impact_kmh", 30.0)),
+            restart_window_seconds=max(0, collector.getint("restart_window_seconds", 120)),
+            restart_countdown_seconds=max(
+                3, min(60, collector.getint("restart_countdown_seconds", 10))
+            ),
             config_path=path,
             penalty_dir=folder(server.get("realpenalty_logs_dir", "")),
             spool_dir=Path(collector.get("spool_dir", "spool")),
@@ -471,7 +487,28 @@ STOP = threading.Event()  # "Salir": the main loop stops at once.
 AGAIN = threading.Event()  # After "Configurar…": the collector starts again with the new folders.
 STATUS = {"text": "Paddock: arrancando"}
 
-MENU_SETUP, MENU_LOG, MENU_EXIT = 1, 2, 3
+MENU_SETUP, MENU_LOG, MENU_EXIT, MENU_AUTO_RESTART = 1, 2, 3, 4
+# On: the collector restarts the race after a first-lap incident. main() sets it from
+# collector.ini. The tray menu turns it on and off. Off also stops a countdown that runs.
+AUTO_RESTART = threading.Event()
+
+
+def set_auto_restart(on: bool, config: Path | None) -> None:
+    """Turn the automatic restarts on or off, and keep the choice in collector.ini."""
+    if on:
+        AUTO_RESTART.set()
+    else:
+        AUTO_RESTART.clear()
+    log.info("Automatic restarts %s", "on" if on else "off")
+    if config is None or not config.exists():
+        return
+    try:
+        text, newline = read_text(config)
+        write_text(
+            config, ini_set(text, "collector", "auto_restart", "true" if on else "false"), newline
+        )
+    except OSError as error:
+        log.warning("Cannot save auto_restart in %s: %s", config, error)
 
 
 def set_status(text: str) -> None:
@@ -495,6 +532,8 @@ def tray_action(command: int, config: Path, run_setup=None, open_file=None) -> N
             log.info("New setup saved. The collector starts again.")
             AGAIN.set()
             STOP.set()
+    elif command == MENU_AUTO_RESTART:
+        set_auto_restart(not AUTO_RESTART.is_set(), config)
     elif command == MENU_LOG:
         (open_file or os.startfile)(str(config.parent / "collector.log"))
     elif command == MENU_EXIT:
@@ -627,6 +666,9 @@ class Tray(threading.Thread):
             menu = user32.CreatePopupMenu()
             user32.AppendMenuW(menu, 0x0001, 0, f"Paddock colector {VERSION}")  # Grayed.
             user32.AppendMenuW(menu, 0x0800, 0, None)  # A line.
+            checked = 0x0008 if AUTO_RESTART.is_set() else 0  # MF_CHECKED
+            user32.AppendMenuW(menu, checked, MENU_AUTO_RESTART, "Reinicio automático")
+            user32.AppendMenuW(menu, 0x0800, 0, None)
             user32.AppendMenuW(menu, 0, MENU_SETUP, "Configurar…")
             user32.AppendMenuW(menu, 0, MENU_LOG, "Abrir registro")
             user32.AppendMenuW(menu, 0x0800, 0, None)
@@ -1983,8 +2025,16 @@ def use_preset(settings: Settings, preset: Path) -> None:
     log.info("The preset is now %s", preset)
 
 
+UPLOAD_LOCK = threading.Lock()  # The main loop and an automatic restart can both upload.
+
+
 def upload_pending(app: App, state: State) -> bool:
     """Send what is waiting. Gives False after a failure, so the caller waits longer."""
+    with UPLOAD_LOCK:
+        return _upload_pending(app, state)
+
+
+def _upload_pending(app: App, state: State) -> bool:
     for sha256, name, kind, spooled in state.unsent_files():
         try:
             result = app.send_file(name, kind, Path(spooled).read_bytes())
@@ -2114,10 +2164,12 @@ def parse_packet(data: bytes, drivers: dict[int, dict]) -> dict | None:
         }
         try:
             # The conditions of the session. An old server can send a shorter packet.
-            reader.uint16()  # wait time
+            data["wait_seconds"] = reader.uint16()
             data["air_temp_c"] = reader.byte()
             data["road_temp_c"] = reader.byte()
             data["weather"] = reader.string()
+            # The time since the start of the session. Below 0 before the start lights of a race.
+            data["elapsed_ms"] = reader.int32()
         except struct.error:
             pass
         return {"kind": "session_started", "data": data}
@@ -2172,13 +2224,22 @@ class EventListener(threading.Thread):
     """Listens as a Content Manager extra plugin. With request_positions on, it asks the
     server for car positions at each new session. It sends nothing else."""
 
-    def __init__(self, settings: Settings, state: State, run_id: str, live: LiveCars | None = None):
+    def __init__(
+        self,
+        settings: Settings,
+        state: State,
+        run_id: str,
+        live: LiveCars | None = None,
+        restarter: AutoRestarter | None = None,
+    ):
         super().__init__(daemon=True, name="udp")
         self.settings = settings
         self.state = state
         self.run_id = run_id
         self.live = LIVE_CARS if live is None else live  # For the Real Penalty web filter.
+        self.restarter = restarter
         self.seq = 0
+        self.store_lock = threading.Lock()  # The restart countdown also stores events.
         self.drivers: dict[int, dict] = {}
         self.sock: socket.socket | None = None
         # Positions come many times a second. They go to the app in chunks of 5 seconds.
@@ -2186,8 +2247,27 @@ class EventListener(threading.Thread):
         self.chunk: dict[str, list[list[float]]] = {}
 
     def _store(self, event: dict) -> None:
-        self.state.add_event(self.run_id, self.seq, event)
-        self.seq += 1
+        with self.store_lock:
+            self.state.add_event(self.run_id, self.seq, event)
+            self.seq += 1
+
+    def store(self, kind: str, data: dict, now: float) -> None:
+        """Store an event of the collector itself, for example an automatic restart."""
+        self._store(
+            {"kind": kind, "at": datetime.fromtimestamp(now, UTC).isoformat(), "data": data}
+        )
+
+    def send_to_server(self, packet: bytes) -> bool:
+        """Send one packet to the UDP plugin port of the AC server."""
+        port = self.settings.server_udp_port
+        if not (port and self.sock):
+            return False
+        try:
+            self.sock.sendto(packet, ("127.0.0.1", port))
+        except OSError as error:
+            log.warning("Cannot send to the AC server: %s", error)
+            return False
+        return True
 
     def flush_positions(self) -> dict | None:
         if self.chunk_start is None or not self.chunk:
@@ -2248,6 +2328,9 @@ class EventListener(threading.Thread):
         self._store(event)
         if event["kind"] == "session_started":
             self.request_positions()
+        if self.restarter is not None:
+            # After the store: the event of the incident goes to the app before the restart.
+            self.restarter.on_event(event, now)
         return event
 
     def run(self) -> None:
@@ -2268,6 +2351,255 @@ class EventListener(threading.Thread):
             self.handle(data, source)
 
 
+# Automatic restarts
+#
+# The league rule: a crash in the first lap of a race restarts the race. The collector does the
+# restart by itself, so the admin does not have to see the crash and type the command:
+#
+# - A trigger is a collision with a car or with the track at restart_min_impact_kmh or more, a
+#   Real Penalty cut penalty, or a Real Penalty false start (a jump start penalty or DSQ).
+# - Only in a race session, from the start lights until the first car completes lap 1, and at
+#   most restart_window_seconds after the start (a long track).
+# - The collector stores the restart and its cause first, and sends it to the app during the
+#   countdown. Without the app, the restart still happens: the event stays in the spool and
+#   goes to the app later.
+# - The countdown shows a red flag: chat messages that start with RED_FLAG. The Paddock script
+#   (paddock.lua) shows them as a red flag with the countdown on the screen of each driver.
+# - Then the collector sends RESTART_SESSION to the AC server. The new start can restart again.
+# - "Reinicio automático" in the tray menu turns it on and off. Off also stops a countdown.
+
+RED_FLAG = "BANDERA ROJA"  # paddock.lua looks for chat messages that start with this text.
+RESTART_UPLOAD_WAIT = 5.0  # Extra seconds for the upload of the restart, after the countdown.
+CHAT_AT = {10, 5, 3, 2, 1}  # The countdown seconds with a chat message. The script counts down.
+NEW_PENALTY = re.compile(
+    r"New penalty - Car ID: (\d+) - Name: (.*?) - GUID: (\d*) - Penalty: .*? - Cause: (\w+)"
+)
+JUMP_DSQ = re.compile(
+    r"(?:DSQ|Set disqualified) - (?:Rolling )?Jump Start - "
+    r"Car ID: (\d+) - Name: (.*?) - GUID: (\d*)"
+)
+PENALTY_CAUSES = {"cutting": "cut", "jump": "false_start"}
+CAUSE_TEXT = {
+    "collision_car": "choque entre autos",
+    "collision_env": "choque contra la pista",
+    "cut": "penalización por corte",
+    "false_start": "largada en falso",
+}
+
+
+def chat_packet(text: str) -> bytes:
+    """BROADCAST_CHAT: a chat message from the server to every driver."""
+    text = text[:255]
+    return struct.pack("<BB", BROADCAST_CHAT, len(text)) + text.encode("utf-32-le")
+
+
+def cause_text(trigger: dict) -> str:
+    """The cause for the drivers, for example "choque entre autos: Driver 05 y Driver 03"."""
+    name = trigger.get("name") or f"auto {trigger.get('car_id')}"
+    text = f"{CAUSE_TEXT[trigger['cause']]}: {name}"
+    other = trigger.get("other") or {}
+    if trigger["cause"] == "collision_car" and other:
+        text += f" y {other.get('name') or 'auto ' + str(other.get('car_id'))}"
+    return text
+
+
+def penalty_trigger(line: str) -> dict | None:
+    """A restart trigger from one line of a Real Penalty race log, or None."""
+    if match := JUMP_DSQ.search(line):
+        car_id, name, guid = match.groups()
+        return {"cause": "false_start", "car_id": int(car_id), "name": name, "guid": guid}
+    if (match := NEW_PENALTY.search(line)) and match.group(4).lower() in PENALTY_CAUSES:
+        car_id, name, guid, cause = match.groups()
+        return {
+            "cause": PENALTY_CAUSES[cause.lower()],
+            "car_id": int(car_id),
+            "name": name,
+            "guid": guid,
+        }
+    return None
+
+
+class AutoRestarter:
+    """Watches the first lap of each race start. A trigger starts the countdown and the
+    restart. store, send, and upload come from the event listener and the main loop."""
+
+    def __init__(self, settings: Settings, store, send, upload, sleep=None):
+        self.settings = settings
+        self.store = store  # store(kind, data, now)
+        self.send = send  # send(packet) -> bool
+        self.upload = upload  # upload() -> bool
+        self.sleep = sleep or (lambda seconds: STOP.wait(seconds))
+        self.lock = threading.Lock()
+        self.race_start: float | None = None
+        self.first_lap_done = False
+        self.busy = False  # A countdown runs, or this start already restarted.
+        self.session = 0  # Goes up at each new session. An old countdown then stops.
+        self.thread: threading.Thread | None = None
+
+    def window_open(self, now: float) -> bool:
+        start = self.race_start
+        return (
+            start is not None
+            and not self.first_lap_done
+            and not self.busy
+            and start <= now <= start + self.settings.restart_window_seconds
+        )
+
+    def on_event(self, event: dict, now: float) -> None:
+        kind, data = event["kind"], event.get("data", {})
+        if kind == "session_started":
+            with self.lock:
+                self.session += 1
+                self.busy = False
+                self.first_lap_done = False
+                self.race_start = None
+                if data.get("type") == RACE:
+                    if data.get("elapsed_ms") is not None:
+                        self.race_start = now - data["elapsed_ms"] / 1000
+                    else:
+                        self.race_start = now + data.get("wait_seconds", 0)
+            return
+        if kind == "session_ended":
+            with self.lock:
+                self.race_start = None
+            return
+        if kind == "lap_completed":
+            with self.lock:
+                if self.race_start is not None and now >= self.race_start:
+                    self.first_lap_done = True  # The first car completed lap 1.
+            return
+        if kind in ("collision_car", "collision_env"):
+            if data.get("speed_kmh", 0) >= self.settings.restart_min_impact_kmh:
+                trigger = {
+                    "cause": kind,
+                    "car_id": data.get("car_id"),
+                    "guid": data.get("guid", ""),
+                    "name": data.get("name", ""),
+                    "speed_kmh": data.get("speed_kmh"),
+                }
+                if kind == "collision_car" and data.get("other"):
+                    other = data["other"]
+                    trigger["other"] = {
+                        "car_id": other.get("car_id"),
+                        "guid": other.get("guid", ""),
+                        "name": other.get("name", ""),
+                    }
+                self.trigger(trigger, now)
+
+    def on_penalty_line(self, line: str, now: float) -> bool:
+        trigger = penalty_trigger(line)
+        return trigger is not None and self.trigger(trigger, now)
+
+    def trigger(self, trigger: dict, now: float) -> bool:
+        """Start the countdown, when automatic restarts are on and the first lap runs."""
+        with self.lock:
+            if not AUTO_RESTART.is_set() or not self.window_open(now):
+                return False
+            self.busy = True
+            session = self.session
+            seconds = round(now - self.race_start, 1)
+        trigger = {
+            **trigger,
+            "seconds_after_start": seconds,
+            "countdown_seconds": self.settings.restart_countdown_seconds,
+        }
+        self.store("auto_restart", trigger, now)  # On disk first: the restart is never lost.
+        log.warning(
+            "Automatic restart in %s s: %s", trigger["countdown_seconds"], cause_text(trigger)
+        )
+        self.thread = threading.Thread(
+            target=self.countdown, args=(trigger, session), daemon=True, name="restart"
+        )
+        self.thread.start()
+        return True
+
+    def cancelled(self, session: int) -> bool:
+        return not AUTO_RESTART.is_set() or STOP.is_set() or self.session != session
+
+    def countdown(self, trigger: dict, session: int) -> None:
+        uploader = threading.Thread(target=self._upload, daemon=True, name="restart-upload")
+        uploader.start()
+        text = cause_text(trigger)
+        for left in range(trigger["countdown_seconds"], 0, -1):
+            if self.cancelled(session):
+                return self._cancel(trigger, session)
+            if left in CHAT_AT or left == trigger["countdown_seconds"]:
+                self.send(chat_packet(f"{RED_FLAG}: reinicio en {left} s. {text}"))
+            self.sleep(1)
+        if self.cancelled(session):
+            return self._cancel(trigger, session)
+        uploader.join(RESTART_UPLOAD_WAIT)  # The app gets the cause first, when it answers.
+        sent = self.send(struct.pack("<B", RESTART_SESSION))
+        self.store("auto_restart_sent" if sent else "auto_restart_failed", trigger, time.time())
+        if sent:
+            log.warning("Sent the restart to the AC server")
+        else:
+            log.error("The automatic restart failed: no server_udp_port, or no UDP link")
+
+    def _cancel(self, trigger: dict, session: int) -> None:
+        if self.session == session:  # A new session already ends the red flag by itself.
+            self.send(chat_packet(f"{RED_FLAG}: reinicio cancelado"))
+            with self.lock:
+                self.busy = False  # The window can still give a restart for this start.
+        self.store("auto_restart_cancelled", trigger, time.time())
+        log.warning("Automatic restart cancelled")
+
+    def _upload(self) -> None:
+        try:
+            if not self.upload():
+                log.warning("The app did not get the restart. It goes later from the spool.")
+        except Exception:  # The restart does not wait for an upload error.
+            log.exception("Upload of the restart failed")
+
+
+class PenaltyLogWatcher(threading.Thread):
+    """Reads the new lines of the newest Real Penalty race log, every second, for the cut
+    penalties and the false starts of the first lap."""
+
+    def __init__(self, folder: Path, restarter: AutoRestarter):
+        super().__init__(daemon=True, name="rp-log")
+        self.folder = folder
+        self.restarter = restarter
+        self.path: Path | None = None
+        self.offset = 0
+        self.rest = b""
+
+    def newest(self) -> Path | None:
+        try:
+            logs = [p for p in self.folder.glob("race*.log") if p.is_file()]
+        except OSError:
+            return None
+        return max(logs, key=lambda p: p.stat().st_mtime, default=None)
+
+    def poll(self, now: float, first: bool = False) -> None:
+        path = self.newest()
+        if path is None:
+            return
+        if path != self.path:
+            self.path, self.rest = path, b""
+            # At the first look, the log is old: only its new lines count.
+            self.offset = path.stat().st_size if first else 0
+        try:
+            with path.open("rb") as handle:
+                handle.seek(self.offset)
+                chunk = handle.read()
+        except OSError:
+            return
+        self.offset += len(chunk)
+        lines = (self.rest + chunk).split(b"\n")
+        self.rest = lines.pop()  # A line without its end comes again at the next poll.
+        for line in lines:
+            self.restarter.on_penalty_line(line.decode("utf-8", errors="replace"), now)
+
+    def run(self) -> None:
+        self.poll(time.time(), first=True)
+        while not STOP.wait(1.0):
+            try:
+                self.poll(time.time())
+            except Exception:
+                log.exception("Real Penalty log error")
+
+
 # Main loop
 
 
@@ -2279,8 +2611,23 @@ def run(settings: Settings) -> None:
         settings.since = state.meta("since") or datetime.now().strftime("%Y-%m-%d")
         state.set_meta("since", settings.since)
     app = App(settings)
+    if settings.auto_restart:
+        AUTO_RESTART.set()
+    else:
+        AUTO_RESTART.clear()
     if settings.udp_port:
-        EventListener(settings, state, uuid.uuid4().hex).start()
+        listener = EventListener(settings, state, uuid.uuid4().hex)
+        listener.restarter = AutoRestarter(
+            settings,
+            store=listener.store,
+            send=listener.send_to_server,
+            upload=lambda: upload_pending(app, state),
+        )
+        listener.start()
+        if settings.penalty_dir:
+            PenaltyLogWatcher(settings.penalty_dir, listener.restarter).start()
+        if settings.auto_restart and not settings.server_udp_port:
+            log.warning("Automatic restarts need server_udp_port in collector.ini")
     wait = settings.poll_seconds
     next_ping = next_update = 0.0
     reported: dict[int, str] = {}

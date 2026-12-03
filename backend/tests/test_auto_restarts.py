@@ -176,3 +176,50 @@ def test_a_pit_entry_in_the_log_of_a_restart_is_not_a_pit_stop(api, champ_admin,
     upload_log(round_, "race_2.log", race_log(2), champ_admin)
     pits, _ = _log_laps(round_, Session.Kind.RACE)
     assert pits == {}  # The final log: no pit entry.
+
+
+def test_an_automatic_restart_of_the_collector_gives_its_trigger_and_driver(
+    api, champ_admin, round_, grid
+):
+    d1, d2, d3 = grid
+    collector(
+        round_,
+        champ_admin,
+        [
+            *starts_at(0),
+            # The first collision is D1, but the collector restarted for the crash of D3 and D2.
+            ("collision_env", 10, {"guid": GUIDS[0], "speed_kmh": 12}),
+            (
+                "auto_restart",
+                15,
+                {
+                    "cause": "collision_car",
+                    "guid": GUIDS[2],
+                    "name": "Old name",
+                    "speed_kmh": 64.0,
+                    "seconds_after_start": 15.0,
+                    "other": {"guid": GUIDS[1], "name": "x"},
+                },
+            ),
+            ("auto_restart_sent", 25, {"cause": "collision_car", "guid": GUIDS[2]}),
+            *starts_at(40),
+            ("auto_restart", 50, {"cause": "cut", "guid": GUIDS[1], "seconds_after_start": 10.0}),
+            *starts_at(80),
+        ],
+    )
+    data = api(champ_admin).get(f"/rounds/{round_.id}/restarts").json()
+    first, second = sorted(Restart.objects.all(), key=lambda r: r.abandoned_attempt.number)
+    assert first.reason == Restart.Reason.FIRST_LAP_CRASH
+    assert list(first.responsible_entries.all()) == [d3]
+    assert first.review_status == "pending"
+    assert second.reason == Restart.Reason.OTHER
+    assert list(second.responsible_entries.all()) == [d2]
+    by_attempt = {r["abandoned_attempt"]: r for r in data["restarts"]}
+    assert by_attempt[1]["automatic"] == {
+        "cause": "collision_car",
+        "driver_name": "D3",
+        "other_name": "D2",
+        "speed_kmh": 64.0,
+        "seconds_after_start": 15.0,
+    }
+    assert by_attempt[2]["automatic"]["cause"] == "cut"

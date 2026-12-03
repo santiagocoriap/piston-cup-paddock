@@ -84,6 +84,7 @@ Examples for a driver who only wins:
 - The driver who crashes first in the abandoned start causes the restart.
 - An admin confirms the responsible driver. The app can suggest the driver from the first collision in the data, but it does not confirm the driver.
 - A restart for a server or technical problem has no responsible driver.
+- The server collector restarts the race by itself after a first-lap incident: a collision at 30 km/h or more, a cut penalty, or a false start. The first lap ends when the first car completes lap 1, or 2 minutes after the start. Drivers see a red flag and a countdown of 10 seconds first. The app suggests the driver of the incident. An admin still confirms the driver.
 
 ## Track records
 

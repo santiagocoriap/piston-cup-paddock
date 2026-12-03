@@ -52,6 +52,16 @@ class RestartIncidentOut(Schema):
     cars: list[str]
 
 
+class AutoTriggerOut(Schema):
+    """What started an automatic restart of the server collector."""
+
+    cause: str  # collision_car, collision_env, cut, or false_start
+    driver_name: str
+    other_name: str | None = None
+    speed_kmh: float | None = None
+    seconds_after_start: float | None = None
+
+
 class RestartOut(Schema):
     id: int
     abandoned_attempt: int
@@ -70,6 +80,8 @@ class RestartOut(Schema):
     incidents: list[RestartIncidentOut] = []
     # The driver of the first collision of the abandoned start. A suggestion, not a decision.
     suggested: list[ResponsibleOut] = []
+    # The trigger, when the server collector restarted the race by itself.
+    automatic: AutoTriggerOut | None = None
 
 
 class CausedOut(Schema):
@@ -103,10 +115,13 @@ def _round(user, round_id: int) -> Round:
     return round_
 
 
-def _restart_out(restart: Restart, evidence: dict | None = None) -> RestartOut:
+def _restart_out(
+    restart: Restart, evidence: dict | None = None, automatic: dict | None = None
+) -> RestartOut:
     replacement = restart.replacement_attempt
     incidents, suggested = (evidence or {}).get(restart.abandoned_attempt.number, ([], []))
     return RestartOut(
+        automatic=(automatic or {}).get(restart.abandoned_attempt.number),
         incidents=incidents,
         suggested=suggested,
         id=restart.id,
@@ -165,6 +180,49 @@ def _collector_evidence(round_: Round) -> dict[int, tuple[list, list]]:
     return evidence
 
 
+def auto_restarts(round_: Round) -> dict[int, dict]:
+    """For each race start number: the trigger of the automatic restart of the collector (the
+    first "auto_restart" event after the start), with the GUIDs of the drivers."""
+    from apps.collectors.incident_api import WINDOW
+    from apps.collectors.models import CollectorEvent
+
+    starts = _start_times(round_)
+    if not starts:
+        return {}
+    events = CollectorEvent.objects.filter(
+        token__championship_id=round_.season.championship_id,
+        kind="auto_restart",
+        occurred_at__gte=round_.scheduled_at - WINDOW,
+        occurred_at__lte=round_.scheduled_at + WINDOW,
+    ).order_by("occurred_at")
+    found: dict[int, dict] = {}
+    for event in events:
+        before = [n for n, at in starts.items() if at <= event.occurred_at]
+        if before and max(before) not in found:
+            found[max(before)] = event.data or {}
+    return found
+
+
+def _auto_out(round_: Round) -> dict[int, AutoTriggerOut]:
+    entries = by_guid(round_.season.entries.select_related("driver"))
+
+    def name(car: dict) -> str:
+        entry = entries.get(car.get("guid") or "")
+        return entry.driver.display_name if entry else (car.get("name") or "?")
+
+    out = {}
+    for number, data in auto_restarts(round_).items():
+        other = data.get("other") or None
+        out[number] = AutoTriggerOut(
+            cause=str(data.get("cause", "")),
+            driver_name=name(data),
+            other_name=name(other) if other else None,
+            speed_kmh=data.get("speed_kmh"),
+            seconds_after_start=data.get("seconds_after_start"),
+        )
+    return out
+
+
 def _start_times(round_: Round) -> dict[int, object]:
     from apps.collectors.incident_api import WINDOW
     from apps.collectors.models import CollectorEvent
@@ -195,9 +253,10 @@ def _round_restarts(round_: Round) -> RoundRestartsOut:
     )
     summary = summarize(restarts)
     evidence = _collector_evidence(round_)
+    automatic = _auto_out(round_)
     return RoundRestartsOut(
         attempts=[AttemptOut(number=a.number, status=a.status) for a in session.attempts.all()],
-        restarts=[_restart_out(r, evidence) for r in restarts],
+        restarts=[_restart_out(r, evidence, automatic) for r in restarts],
         summary=SummaryOut(
             total=summary.total,
             caused=[CausedOut(**vars(c)) for c in summary.caused],

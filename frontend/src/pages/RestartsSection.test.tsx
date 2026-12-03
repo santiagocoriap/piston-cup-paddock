@@ -56,6 +56,31 @@ const same = (id: number, from: number) => ({
 })
 
 describe('RestartsSection', () => {
+  it('shows the trigger of an automatic restart of the collector', async () => {
+    mockApi({
+      'GET /api/rounds/9/restarts': () =>
+        json(200, {
+          ...data,
+          restarts: [
+            {
+              ...same(30, 1),
+              reason: 'first_lap_crash',
+              automatic: {
+                cause: 'collision_car', driver_name: 'Juan', other_name: 'Ana',
+                speed_kmh: 63.6, seconds_after_start: 14.8,
+              },
+            },
+          ],
+        }),
+    })
+    show(false)
+    expect(
+      await screen.findByText(
+        'Reinicio automático del colector: choque entre autos de Juan + Ana, 15 s después de la largada. Un admin confirma. (64 km/h)',
+      ),
+    ).toBeInTheDocument()
+  })
+
   it('puts restarts with the same values in one row', async () => {
     mockApi({
       'GET /api/rounds/9/restarts': () =>

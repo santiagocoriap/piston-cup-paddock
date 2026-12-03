@@ -5290,6 +5290,22 @@ export interface components {
             /** Status */
             status: string;
         };
+        /**
+         * AutoTriggerOut
+         * @description What started an automatic restart of the server collector.
+         */
+        AutoTriggerOut: {
+            /** Cause */
+            cause: string;
+            /** Driver Name */
+            driver_name: string;
+            /** Other Name */
+            other_name?: string | null;
+            /** Speed Kmh */
+            speed_kmh?: number | null;
+            /** Seconds After Start */
+            seconds_after_start?: number | null;
+        };
         /** CausedOut */
         CausedOut: {
             /** Entry Id */
@@ -5361,6 +5377,7 @@ export interface components {
              * @default []
              */
             suggested?: components["schemas"]["ResponsibleOut"][];
+            automatic?: components["schemas"]["AutoTriggerOut"] | null;
         };
         /** RoundRestartsOut */
         RoundRestartsOut: {

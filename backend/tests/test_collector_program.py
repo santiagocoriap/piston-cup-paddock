@@ -1191,3 +1191,251 @@ def test_the_filter_sends_the_pages_of_the_server_with_the_change(tmp_path):
         web_filter.stop()
     rp = (exe.parent / "settings.ini").read_text("latin-1").replace("\r\n", "\n")
     assert pc.ini_get(rp, "General", "AC_CFG_FILE") == str(cfg)
+
+
+# Automatic restarts
+
+
+def race_session(elapsed_ms=0, kind=3):
+    return (
+        bytes([pc.NEW_SESSION, 4, 0, 0, 1])
+        + stringw("Server")
+        + string("ks_highlands")
+        + string("layout_long")
+        + string("Race")
+        + bytes([kind])
+        + struct.pack("<HHHBB", 30, 0, 60, 20, 25)
+        + string("3_clear")
+        + struct.pack("<i", elapsed_ms)
+    )
+
+
+def crash(car_id=3, other=7, speed=45.0, env=False):
+    if env:
+        return struct.pack(
+            "<BBBf3f3f", pc.CLIENT_EVENT, pc.CE_COLLISION_WITH_ENV, car_id, speed, 1, 2, 3, 0, 0, 0
+        )
+    return struct.pack(
+        "<BBBBf3f3f",
+        pc.CLIENT_EVENT,
+        pc.CE_COLLISION_WITH_CAR,
+        car_id,
+        other,
+        speed,
+        1,
+        2,
+        3,
+        0,
+        0,
+        0,
+    )
+
+
+def lap_done(car_id=3):
+    return (
+        struct.pack("<BBIB", pc.LAP_COMPLETED, car_id, 95000, 0) + bytes([0]) + struct.pack("<f", 1)
+    )
+
+
+def chat_text(packet: bytes) -> str:
+    assert packet[0] == pc.BROADCAST_CHAT
+    return packet[2:].decode("utf-32-le")
+
+
+class Restarts:
+    """A listener with an automatic restarter. The countdown runs at once (no real sleep)."""
+
+    def __init__(self, tmp_path, uploads=True):
+        s = settings(tmp_path)
+        s.server_udp_port = 11000
+        self.state = pc.State(tmp_path / "state.sqlite3")
+        self.listener = pc.EventListener(s, self.state, "run")
+        self.listener.sock = FakeSocket()
+        self.uploaded = []
+        self.slept = []
+
+        def upload():
+            self.uploaded.append(
+                [json.loads(b)["kind"] for _, _, b in self.state.unsent_events(50)]
+            )
+            return uploads
+
+        self.restarter = pc.AutoRestarter(
+            s,
+            store=self.listener.store,
+            send=self.listener.send_to_server,
+            upload=upload,
+            sleep=self.slept.append,
+        )
+        self.listener.restarter = self.restarter
+        pc.AUTO_RESTART.set()
+        pc.STOP.clear()
+
+    def feed(self, packet, now):
+        self.listener.handle(packet, "127.0.0.1", now=now)
+        if self.restarter.thread is not None:
+            self.restarter.thread.join(5)
+
+    def sent(self):
+        return [data for data, _ in self.listener.sock.sent]
+
+    def kinds(self):
+        return [json.loads(b)["kind"] for _, _, b in self.state.unsent_events(100)]
+
+
+def test_a_first_lap_crash_restarts_after_the_red_flag_countdown(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(connection(car_id=3), 990.0)
+    r.feed(connection(car_id=7, name="Driver 08", guid="76561190000000008"), 990.0)
+    r.feed(race_session(elapsed_ms=-5000), 1000.0)  # The lights go green at 1005.
+    r.feed(crash(speed=45.0), 1003.0)  # Before the start: no restart.
+    assert r.sent() == []
+    r.feed(crash(speed=45.0), 1020.0)
+    sent = r.sent()
+    chats = [chat_text(p) for p in sent[:-1]]
+    assert chats[0] == "BANDERA ROJA: reinicio en 10 s. choque entre autos: Driver 04 y Driver 08"
+    assert [c.split(" s.")[0][-2:].strip() for c in chats] == ["10", "5", "3", "2", "1"]
+    assert sent[-1] == bytes([pc.RESTART_SESSION])
+    assert len(r.slept) == 10
+    # The restart and its cause were stored, and the upload started, before the restart.
+    assert "auto_restart" in r.uploaded[0]
+    stored = [json.loads(b) for _, _, b in r.state.unsent_events(100)]
+    restart = next(e for e in stored if e["kind"] == "auto_restart")
+    assert restart["data"]["cause"] == "collision_car"
+    assert restart["data"]["guid"] == "76561190000000004"
+    assert restart["data"]["other"]["guid"] == "76561190000000008"
+    assert restart["data"]["seconds_after_start"] == 15.0
+    assert r.kinds()[-1] == "auto_restart_sent"
+
+
+def test_a_small_touch_and_a_crash_after_the_first_lap_do_not_restart(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), 1000.0)
+    r.feed(crash(speed=12.0), 1010.0)  # Under 30 km/h.
+    r.feed(lap_done(), 1090.0)  # The first car completes lap 1.
+    r.feed(crash(speed=80.0, env=True), 1095.0)
+    assert r.sent() == []
+    assert "auto_restart" not in r.kinds()
+
+
+def test_a_long_track_restarts_only_in_the_first_two_minutes(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), 1000.0)
+    r.feed(crash(speed=80.0, env=True), 1121.0)
+    assert r.sent() == []
+    r.feed(race_session(), 2000.0)
+    r.feed(crash(speed=80.0, env=True), 2119.0)
+    assert r.sent()[-1] == bytes([pc.RESTART_SESSION])
+    assert chat_text(r.sent()[0]).endswith("choque contra la pista: auto 3")
+
+
+def test_no_restart_outside_a_race_or_when_turned_off(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(kind=2), 1000.0)  # Qualifying.
+    r.feed(crash(speed=80.0), 1010.0)
+    pc.AUTO_RESTART.clear()
+    r.feed(race_session(), 2000.0)
+    r.feed(crash(speed=80.0), 2010.0)
+    assert r.sent() == []
+    pc.AUTO_RESTART.set()
+
+
+def test_one_restart_for_each_start_and_a_new_start_can_restart_again(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), 1000.0)
+    r.feed(crash(speed=80.0), 1010.0)
+    r.feed(crash(speed=80.0), 1011.0)  # The same start: no second countdown.
+    assert r.sent().count(bytes([pc.RESTART_SESSION])) == 1
+    r.feed(race_session(), 1030.0)  # The restarted race.
+    r.feed(crash(speed=80.0), 1040.0)
+    assert r.sent().count(bytes([pc.RESTART_SESSION])) == 2
+
+
+def test_turning_it_off_during_the_countdown_cancels_the_restart(tmp_path):
+    r = Restarts(tmp_path)
+    r.restarter.sleep = lambda seconds: pc.AUTO_RESTART.clear()  # Off after the first second.
+    r.feed(race_session(), 1000.0)
+    r.feed(crash(speed=80.0), 1010.0)
+    sent = r.sent()
+    assert bytes([pc.RESTART_SESSION]) not in sent
+    assert chat_text(sent[-1]) == "BANDERA ROJA: reinicio cancelado"
+    assert r.kinds()[-1] == "auto_restart_cancelled"
+    pc.AUTO_RESTART.set()
+
+
+def test_the_restart_happens_also_when_the_app_does_not_answer(tmp_path):
+    r = Restarts(tmp_path, uploads=False)
+    r.feed(race_session(), 1000.0)
+    r.feed(crash(speed=80.0), 1010.0)
+    assert r.sent()[-1] == bytes([pc.RESTART_SESSION])
+    # The events wait in the spool for the next upload.
+    assert {"auto_restart", "auto_restart_sent"} <= set(r.kinds())
+
+
+def test_real_penalty_cut_penalties_and_false_starts_restart(tmp_path):
+    assert pc.penalty_trigger(
+        "2026-10-11 19:24:31.697888: New penalty - Car ID: 3 - Name: Driver 04 - GUID: "
+        "76561190000000004 - Penalty: Drive Through - Cause: jump - Other: ['0'] - Lap: 1"
+    ) == {"cause": "false_start", "car_id": 3, "name": "Driver 04", "guid": "76561190000000004"}
+    assert (
+        pc.penalty_trigger(
+            "x: New penalty - Car ID: 2 - Name: Driver 03 - GUID: 76561190000000003 - Penalty: "
+            "Drive Through - Cause: cutting - Other: [] - Lap: 1"
+        )["cause"]
+        == "cut"
+    )
+    assert (
+        pc.penalty_trigger(
+            "x: DSQ - Rolling Jump Start - Car ID: 1 - Name: A - GUID: 765 ---- speed: 90"
+        )["cause"]
+        == "false_start"
+    )
+    assert (
+        pc.penalty_trigger(
+            "x: New penalty - Car ID: 2 - Name: B - GUID: 7 - Penalty: SG - Cause: speed"
+        )
+        is None
+    )
+    assert pc.penalty_trigger("x: Cutting Warning - Car ID: 4 - Name: C - GUID: 7 - Lap: 1") is None
+
+    r = Restarts(tmp_path)
+    logs = tmp_path / "logs"
+    old = logs / "race_penalty_20261011_185400.log"
+    old.write_text("x: New penalty - Car ID: 3 - Name: Old - GUID: 1 - Penalty: DT - Cause: jump\n")
+    watcher = pc.PenaltyLogWatcher(logs, r.restarter)
+    watcher.poll(1000.0, first=True)  # An old log: its lines do not count.
+    r.feed(race_session(), 1000.0)
+    new = logs / "race_penalty_20261011_185506.log"
+    new.write_bytes(
+        b"x: New penalty - Car ID: 3 - Name: Driver 04 - GUID: 7656 - Penalty: DT - Cau"
+    )
+    age(old, 60)
+    watcher.poll(1005.0)
+    assert r.sent() == []  # Half a line waits.
+    with new.open("ab") as handle:
+        handle.write(b"se: jump - Other: ['0'] - Lap: 1\n")
+    watcher.poll(1006.0)
+    r.restarter.thread.join(5)
+    assert "largada en falso: Driver 04" in chat_text(r.sent()[0])
+    assert r.sent()[-1] == bytes([pc.RESTART_SESSION])
+
+
+def test_the_tray_turns_automatic_restarts_on_and_off_and_saves_it(tmp_path):
+    config = tmp_path / "collector.ini"
+    config.write_text("[app]\nurl = x\n\n[collector]\nudp_port = 6973\n", encoding="utf-8")
+    pc.AUTO_RESTART.set()
+    pc.tray_action(pc.MENU_AUTO_RESTART, config)
+    assert not pc.AUTO_RESTART.is_set()
+    assert pc.ini_get(config.read_text(encoding="utf-8"), "collector", "auto_restart") == "false"
+    pc.tray_action(pc.MENU_AUTO_RESTART, config)
+    assert pc.AUTO_RESTART.is_set()
+    assert pc.ini_get(config.read_text(encoding="utf-8"), "collector", "auto_restart") == "true"
+    assert pc.ini_get(config.read_text(encoding="utf-8"), "collector", "udp_port") == "6973"
+
+
+def test_auto_restart_settings_load_with_defaults(tmp_path):
+    config = tmp_path / "collector.ini"
+    config.write_text("[app]\nurl = x\nkey = k\n[server]\n[collector]\n", encoding="utf-8")
+    s = pc.Settings.load(config)
+    assert (s.auto_restart, s.restart_min_impact_kmh, s.restart_window_seconds) == (True, 30.0, 120)
+    assert s.restart_countdown_seconds == 10
