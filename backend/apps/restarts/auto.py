@@ -7,6 +7,8 @@ league rules:
 - A bad launch: Real Penalty gives a jump start penalty. The driver with the penalty causes the
   restart. Real Penalty writes one log for each start, so the logs and the starts go in order.
 - An accident: the driver of the first collision of the start causes the restart.
+- An automatic restart of the collector: its trigger (a crash, a cut penalty, or a false start)
+  comes first. The driver of the trigger causes the restart.
 
 The responsible driver is a suggestion: the review status stays "pending" for a steward.
 """
@@ -46,18 +48,32 @@ def _jump_starts(round_: Round, starts: int) -> dict[int, list[str]]:
     return found
 
 
+AUTO_REASONS = {
+    "collision_car": Restart.Reason.FIRST_LAP_CRASH,
+    "collision_env": Restart.Reason.FIRST_LAP_CRASH,
+    "false_start": Restart.Reason.FALSE_START,
+    "cut": Restart.Reason.OTHER,
+}
+
+
 def _assign(round_: Round, restarts: list[Restart], starts: int) -> None:
     """Set the reason and the responsible drivers of restarts from the evidence."""
-    from .api import _collector_evidence
+    from .api import _collector_evidence, auto_restarts
 
     evidence = _collector_evidence(round_)
     jumps = _jump_starts(round_, starts)
+    automatic = auto_restarts(round_)
     entries = by_guid(round_.season.entries.select_related("driver"))
     for restart in restarts:
         number = restart.abandoned_attempt.number
         jumpers = [entries[g] for g in jumps.get(number, []) if g in entries]
         suggested = evidence.get(number, ([], []))[1]
-        if jumpers:
+        trigger = automatic.get(number) or {}
+        if trigger.get("cause") in AUTO_REASONS:
+            reason = AUTO_REASONS[trigger["cause"]]
+            guid = trigger.get("guid") or ""
+            responsible = [entries[guid]] if guid in entries else []
+        elif jumpers:
             reason = Restart.Reason.FALSE_START
             responsible = jumpers
         elif suggested:

@@ -33,6 +33,7 @@ const REVIEWS: NonNullable<RestartIn['review_status']>[] = ['pending', 'confirme
 function sameKey(restart: RestartOut): string | null {
   if (restart.responsible.length > 0 || (restart.incidents?.length ?? 0) > 0) return null
   if (restart.suggested && restart.suggested.length > 0) return null
+  if (restart.automatic) return null
   return [
     restart.lap,
     restart.reason,
@@ -347,7 +348,20 @@ function RestartRow({
         <td>
           {restart.responsibility === 'drivers' ? names : t(`restarts.responsibilities.${restart.responsibility}`)}
           {restart.responsible.length > 1 && <span className="badge">{t('restarts.sharedBadge')}</span>}
-          {restart.suggested && restart.suggested.length > 0 && restart.review_status === 'pending' && (
+          {restart.automatic && (
+            <div className="muted">
+              {t('restarts.automatic', {
+                cause: t(`restarts.autoCauses.${restart.automatic.cause}`, { defaultValue: restart.automatic.cause }),
+                driver: restart.automatic.other_name
+                  ? `${restart.automatic.driver_name} + ${restart.automatic.other_name}`
+                  : restart.automatic.driver_name,
+                seconds: Math.round(restart.automatic.seconds_after_start ?? 0),
+              })}
+              {restart.automatic.speed_kmh != null &&
+                ` (${t('restarts.autoSpeed', { speed: Math.round(restart.automatic.speed_kmh) })})`}
+            </div>
+          )}
+          {!restart.automatic && restart.suggested && restart.suggested.length > 0 && restart.review_status === 'pending' && (
             <div className="muted">
               {t('restarts.suggested', { names: restart.suggested.map((s) => s.driver_name).join(', ') })}
             </div>

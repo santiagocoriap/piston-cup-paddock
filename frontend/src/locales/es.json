@@ -789,7 +789,15 @@
     "groupCount_one": "×{{count}}",
     "groupCount_other": "×{{count}}",
     "showEach": "Ver uno por uno",
-    "hideEach": "Ocultar"
+    "hideEach": "Ocultar",
+    "automatic": "Reinicio automático del colector: {{cause}} de {{driver}}, {{seconds}} s después de la largada. Un admin confirma.",
+    "autoSpeed": "{{speed}} km/h",
+    "autoCauses": {
+      "collision_car": "choque entre autos",
+      "collision_env": "choque contra la pista",
+      "cut": "penalización por corte",
+      "false_start": "largada en falso"
+    }
   },
   "review": {
     "status": {

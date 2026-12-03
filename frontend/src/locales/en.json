@@ -789,7 +789,15 @@
     "groupCount_one": "×{{count}}",
     "groupCount_other": "×{{count}}",
     "showEach": "Show each one",
-    "hideEach": "Hide"
+    "hideEach": "Hide",
+    "automatic": "Automatic restart by the collector: {{cause}} by {{driver}}, {{seconds}} s after the start. An admin confirms.",
+    "autoSpeed": "{{speed}} km/h",
+    "autoCauses": {
+      "collision_car": "collision between cars",
+      "collision_env": "collision with the track",
+      "cut": "cut penalty",
+      "false_start": "false start"
+    }
   },
   "review": {
     "status": {

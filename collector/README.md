@@ -2,7 +2,7 @@
 
 The collector runs on the computer of the AC server. It sends new result files and Real Penalty logs to the app. It can also listen to the UDP plugin events.
 
-The collector only reads, with two exceptions that are off by default: "Enviar al servidor" and the request for car positions. See below. If the app is not available, the collector keeps the files and sends them later.
+The collector only reads, with three exceptions: "Enviar al servidor" (off by default), the request for car positions (off by default), and the automatic restarts (on by default). See below. If the app is not available, the collector keeps the files and sends them later.
 
 ## Install (Windows program)
 
@@ -29,7 +29,7 @@ Open "Iniciar Paddock" in place of Real Penalty. It starts Real Penalty in its o
 - If the server never starts, it stops after 6 hours.
 - A second click finds the first collector and does not start one more. It still starts Real Penalty when Real Penalty does not run.
 - The log is `collector.log`, next to `collector.ini`. A wrong `collector.ini` shows a message.
-- While it runs, an icon next to the Windows clock shows the state. A click on the icon opens a menu: "Configurar…" (the setup window, then the collector starts again), "Abrir registro", and "Salir".
+- While it runs, an icon next to the Windows clock shows the state. A click on the icon opens a menu: "Reinicio automático" (on or off), "Configurar…" (the setup window, then the collector starts again), "Abrir registro", and "Salir".
 
 ### The Real Penalty web filter
 
@@ -48,6 +48,25 @@ Each change goes into `collector.log` as a warning ("the AC server showed DC for
 - Start Real Penalty with "Iniciar Paddock". A Real Penalty that you start by hand while the collector runs also uses the filter.
 - If you click "Salir" during a race, Real Penalty gets no web pages until its next start. Its other checks continue.
 - To turn the filter off, set `realpenalty_filter = false` in `collector.ini`.
+
+### Automatic restarts
+
+The league rule: a crash in the first lap of a race restarts the race. The collector does the restart by itself.
+
+1. These incidents start a restart:
+   - A collision with a car or with the track, at 30 km/h or more (`restart_min_impact_kmh`).
+   - A Real Penalty cut penalty.
+   - A false start: a Real Penalty jump start penalty or DSQ.
+2. Only in a race, from the start lights until the first car completes lap 1. On a long track, only in the first 2 minutes after the start (`restart_window_seconds`).
+3. The collector saves the restart and its cause on disk. It sends them to the app during the countdown.
+4. Each driver sees a red flag with a countdown of 10 seconds (`restart_countdown_seconds`). The Paddock script shows it on the screen. The chat also shows it.
+5. The collector restarts the race session. The new start can restart again. There is no limit.
+
+- If the app does not answer, the restart still happens. The collector sends the restart to the app later.
+- The app shows the cause and the driver in the restarts of the round. A steward still confirms the responsible driver.
+- To stop automatic restarts, click "Reinicio automático" in the tray menu. The collector keeps the choice in `collector.ini` (`auto_restart`). A click during the countdown cancels the restart.
+- It needs the live data: `udp_port` and `server_udp_port`.
+- An admin can still restart by hand, as before.
 
 ### Health
 
@@ -133,4 +152,4 @@ The replay needs car positions. The AC server sends them only to a plugin that a
 1. Find `UDP_PLUGIN_LOCAL_PORT` in the `server_cfg.ini` of the server.
 2. In `collector.ini`, set `server_udp_port` to that port, and set `request_positions = true`.
 
-At each new session the collector sends one packet to the server: the request for positions every 200 ms. It sends no other command. The old `live_logger.py` did the same next to Real Penalty.
+At each new session the collector sends one packet to the server: the request for positions every 200 ms. The only other commands are the chat messages and the restart of the automatic restarts. The old `live_logger.py` did the same next to Real Penalty.

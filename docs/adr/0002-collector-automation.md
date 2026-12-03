@@ -2,7 +2,7 @@
 
 Date: October 14, 2026
 
-Status: Accepted
+Status: Accepted. Changed by 0003 (the collector restarts a race after a first-lap incident).
 
 ## Context
 
