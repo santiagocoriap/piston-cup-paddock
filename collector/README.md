@@ -54,19 +54,52 @@ Each change goes into `collector.log` as a warning ("the AC server showed DC for
 The league rule: a crash in the first lap of a race restarts the race. The collector does the restart by itself.
 
 1. These incidents start a restart:
-   - A collision with a car or with the track, at 30 km/h or more (`restart_min_impact_kmh`).
+   - A heavy collision with a car or with the track (see "How a hit is judged" below). A light touch does nothing.
    - A Real Penalty cut penalty.
    - A false start: a Real Penalty jump start penalty or DSQ.
-2. Only in a race, from the start lights until the first car completes lap 1. On a long track, only in the first 2 minutes after the start (`restart_window_seconds`).
+2. Only in a race, from the start lights until the first car has done 90% of lap 1 (`restart_window_percent`). After that, the race is not restarted by itself. This needs the car positions (`request_positions = true`, see below). Without positions, the window ends when the first car completes lap 1, or 2 minutes after the start (`restart_window_seconds`). A false start can come a moment before the lights, and it counts. The window is checked when the incident happens.
 3. The collector saves the restart and its cause on disk. It sends them to the app during the countdown.
-4. Each driver sees a red flag with a countdown of 10 seconds (`restart_countdown_seconds`). The Paddock script shows it on the screen. The chat also shows it.
-5. The collector restarts the race session. The new start can restart again. There is no limit.
+4. After a collision or a cut penalty, the collector waits 5 seconds (`restart_crash_delay_seconds`). After a collision, this is the time to collect the evidence. Only a false start gets the red flag at once, because a drive through is worth nothing with about 6 drivers.
+5. Each driver sees a red flag with a countdown of 10 seconds (`restart_countdown_seconds`). The Paddock script shows it on the screen. The chat also shows it. With the Real Penalty interface on (see below), Real Penalty also shows its red flag and plays its sound.
+6. After the countdown, the collector restarts the race session. The new start can restart again. There is no limit.
+
+**How a hit is judged.** The AC server sends the collision event 0 to 4 seconds after the impact: the speed drop and the damage report come first. So the collector looks at the 6 seconds before the event too, and then it waits 5 seconds and judges each car in the hit. A heavy hit, or a car in the way, gets the red flag. A light hit gets nothing, and the window stays open for the next incident.
+
+- **Damage report.** The Paddock script of each driver sends the damage of its car to the server as a chat message that starts with `PDK1;`. The script hides this message from the chat window. The collector never stores it and never sends it to the app. Each part has a level: yellow, orange, or red. Only the new damage since before the hit counts. A heavy hit is any of:
+  - a wheel with any damage (yellow or worse),
+  - a red engine or a red gearbox,
+  - 3 or more orange parts (or worse). A side of the body counts here, but never alone: a red side alone is not a heavy hit.
+- **Speed lost.** A car that loses 50 km/h or more within one second (`restart_min_speed_loss_kmh`). This needs the car positions (`request_positions = true`).
+- **A flipped car.** A car on its side or upside down for 1 second or more (the script reads it) is always a heavy hit. This report also starts the red flag by itself, so a roll with no collision (after a bump or a cliff) gets one too. It waits 5 seconds, like a crash.
+- **A car outside the track.** A car with 3 or more wheels outside the track, in its last report, is in the way. This counts even when the hit was light.
+- **No data.** A car with no damage report and no speed (no script, no positions) falls back to the impact speed of the event (`restart_min_impact_kmh`, 30 km/h).
+- The damage limits for yellow, orange, and red are in `paddock.lua` (`BODY_LIMITS`, `WHEEL_LIMITS`, `ENGINE_LIMITS`, `GEARBOX_LIMITS`). They are a first guess. The collector writes the raw values of each report in `collector.log`, so the limits can follow real hits.
+- Drivers get the new script the next time they join the server, after the app serves the new `paddock.lua`.
+- A hit that was judged light is saved as `auto_restart_dismissed` in the events, with the cars of the hit.
+
+An old incident never restarts a race:
+- The collector reads each Real Penalty log one time, from its first line, and never again. Real Penalty can write the end of the old log after it made the new one, and then the old log is the newest again.
+- A log line with a time stamp more than 10 seconds from now is ignored.
+- A countdown stops when the session ends or a new session starts.
+- A restart that comes more than 15 seconds later than planned (for example, the PC slept) is cancelled.
 
 - If the app does not answer, the restart still happens. The collector sends the restart to the app later.
 - The app shows the cause and the driver in the restarts of the round. A steward still confirms the responsible driver.
 - To stop automatic restarts, click "Reinicio automático" in the tray menu. The collector keeps the choice in `collector.ini` (`auto_restart`). A click during the countdown cancels the restart.
 - It needs the live data: `udp_port` and `server_udp_port`.
 - An admin can still restart by hand, as before.
+
+### The Real Penalty interface (optional)
+
+With this, the collector gets the Real Penalty events at once, and it can give Real Penalty admin commands.
+
+1. In the Real Penalty `settings.ini`, section `[General]`, set `external_interface_udp_port` to a free port, for example `53100`, and set `ADMIN_PSW` to a password. Do not open this port in the router.
+2. In the Real Penalty `ac_settings.ini`, section `[Admin]`, put the Steam ID of the server owner in `GUIDs`.
+3. Start Real Penalty and the collector again.
+
+- A command works only while one of these admins is on the server. Without one, the restart still happens, with no Real Penalty red flag.
+- The only command that the collector gives by itself is the red flag of an automatic restart. The code can also give the safety car and the full course yellow (`RealPenaltyLink.command`), but nothing uses them yet.
+- The collector gives a command as a chat message of the admin's car, sent to Real Penalty only. The other drivers do not see a message from the admin.
 
 ### Health
 
@@ -152,4 +185,4 @@ The replay needs car positions. The AC server sends them only to a plugin that a
 1. Find `UDP_PLUGIN_LOCAL_PORT` in the `server_cfg.ini` of the server.
 2. In `collector.ini`, set `server_udp_port` to that port, and set `request_positions = true`.
 
-At each new session the collector sends one packet to the server: the request for positions every 200 ms. The only other commands are the chat messages and the restart of the automatic restarts. The old `live_logger.py` did the same next to Real Penalty.
+At each new session the collector sends one packet to the server: the request for positions every 200 ms. The only other commands to the server are the chat messages and the restart of the automatic restarts. The old `live_logger.py` did the same next to Real Penalty.

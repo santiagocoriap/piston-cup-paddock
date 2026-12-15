@@ -37,6 +37,32 @@ local retryAt = 0
 local status = 'Paddock: conectando'
 local label = ''
 
+-- The damage report. The server collector judges a hit (a red flag or not) with the damage of
+-- the cars, and only the game of each driver knows it. So the script sends the damage of its own
+-- car to the server as a chat message, and the server gives it to the collector. The message
+-- starts with DAMAGE_PREFIX, and this script hides it from the chat window of the driver.
+-- Each part has a level: 0 none, 1 yellow, 2 orange, 3 red. The limits are a first guess. The
+-- collector writes the raw values of each report in its log, so the limits can follow them.
+-- The report also says when the car is on its side or upside down (a flip), for 1 second or more.
+-- Message: PDK1;<4 body sides>;<4 wheels>;<engine>;<gearbox>;<wheels outside>;<raw>;<flipped 0/1>
+local DAMAGE_PREFIX = 'PDK1;'
+local FLIP_UP = 0.3 -- car.up.y below this is a flip: 1 upright, 0 on its side, -1 upside down
+local FLIP_SECONDS = 1.0 -- A bump that lifts the car for a moment is not a flip.
+local flippedFor = 0 -- seconds that the car is flipped now
+local DAMAGE_CHECK_EVERY = 0.5 -- seconds
+local DAMAGE_MIN_GAP = 1.0 -- seconds between two reports: the game refuses chat sent too often
+local DAMAGE_AFTER_HIT = 1.5 -- seconds from a collision to its report, when the damage is final
+local BODY_LIMITS = { 10, 40, 80 } -- km/h of the worst hit on that side of the car
+local WHEEL_LIMITS = { 0.05, 0.25, 0.6 } -- damage of the suspension, from 0 to 1
+local ENGINE_LIMITS = { 0.05, 0.25, 0.6 } -- engine life lost, from 0 to 1
+local GEARBOX_LIMITS = { 0.05, 0.25, 0.6 } -- damage of the gearbox, from 0 to 1
+
+local damageClock = 0
+local damageNextAt = 0 -- os.preciseClock() of the earliest next report
+local damageHitAt = nil -- os.preciseClock() when the report of the last collision is due
+local damageLast = ''
+local damageDue = true -- the first report, and the first report of each session
+
 -- The red flag of an automatic restart. The server collector sends chat messages such as
 -- "BANDERA ROJA: reinicio en 10 s. choque entre autos: Driver 04". The script shows a red flag
 -- with the countdown. "BANDERA ROJA: reinicio cancelado" and a new session remove it.
@@ -44,8 +70,11 @@ local RED_FLAG = 'BANDERA ROJA: '
 local redFlagLeft = 0 -- seconds; 0: no red flag
 local redFlagCause = ''
 
+-- True hides the message from the chat window.
 local function onChat(message)
-  if type(message) ~= 'string' or message:sub(1, #RED_FLAG) ~= RED_FLAG then return end
+  if type(message) ~= 'string' then return false end
+  if message:sub(1, #DAMAGE_PREFIX) == DAMAGE_PREFIX then return true end
+  if message:sub(1, #RED_FLAG) ~= RED_FLAG then return false end
   local seconds, cause = message:match('reinicio en (%d+) s%. ?(.*)$')
   if seconds then
     redFlagLeft = tonumber(seconds) or 0
@@ -53,6 +82,7 @@ local function onChat(message)
   elseif message:find('reinicio cancelado', 1, true) then
     redFlagLeft = 0
   end
+  return false
 end
 
 local function setStatus(text)
@@ -129,11 +159,85 @@ local function vehicleRow()
   return row
 end
 
+local function damageLevel(value, limits)
+  if value >= limits[3] then return 3 end
+  if value >= limits[2] then return 2 end
+  if value >= limits[1] then return 1 end
+  return 0
+end
+
+-- The levels of the car now, and the whole chat message.
+local function damageReport()
+  local body, wheels, raw = '', '', {}
+  for side = 0, 3 do
+    local value = car.damage[side] or 0
+    body = body .. damageLevel(value, BODY_LIMITS)
+    raw[#raw + 1] = math.floor(value + 0.5)
+  end
+  for wheel = 0, 3 do
+    local value = car.suspensionDamage[wheel] or 0
+    wheels = wheels .. damageLevel(value, WHEEL_LIMITS)
+    raw[#raw + 1] = math.floor(value * 100 + 0.5)
+  end
+  local engine = 0
+  if (car.engineLifeLeft or -1) >= 0 then
+    engine = math.max(0, math.min(1, 1 - car.engineLifeLeft / 1000))
+  end
+  local gearbox = math.max(0, math.min(1, car.gearboxDamage or 0))
+  raw[#raw + 1] = math.floor(engine * 100 + 0.5)
+  raw[#raw + 1] = math.floor(gearbox * 100 + 0.5)
+  local levels = body .. ';' .. wheels .. ';' .. damageLevel(engine, ENGINE_LIMITS) .. ';'
+    .. damageLevel(gearbox, GEARBOX_LIMITS)
+  local flipped = flippedFor >= FLIP_SECONDS and 1 or 0
+  -- The first value shows a change (damage or a flip). The second is the chat message.
+  return levels .. ';' .. flipped, DAMAGE_PREFIX .. levels .. ';' .. tostring(car.wheelsOutside or 0)
+    .. ';' .. table.concat(raw, ',') .. ';' .. flipped
+end
+
+-- Sends the report when the damage changed, 1.5 seconds after a collision, and at the start of
+-- each session. The wheels outside the track change all the time, so they never send alone.
+local damageLogged = 0
+local function damageLog(text)
+  -- The first few reports go to the CSP log, to see that they work. Then it stays quiet.
+  if damageLogged < 6 then
+    damageLogged = damageLogged + 1
+    ac.log('Paddock damage report: ' .. text)
+  end
+end
+
+local function reportDamage(dt)
+  local up = car.up
+  if up and up.y < FLIP_UP then flippedFor = flippedFor + dt else flippedFor = 0 end
+  damageClock = damageClock + dt
+  if damageClock < DAMAGE_CHECK_EVERY then return end
+  damageClock = 0
+  local now = os.preciseClock()
+  if now < damageNextAt then return end
+  local ok, levels, text = pcall(damageReport)
+  if not ok then
+    damageLog('cannot read the car: ' .. tostring(levels))
+    return
+  end
+  local afterHit = damageHitAt ~= nil and now >= damageHitAt
+  if not (damageDue or afterHit or levels ~= damageLast) then return end
+  local called, sent = pcall(ac.sendChatMessage, text)
+  damageLog((called and ('sent=' .. tostring(sent)) or ('error=' .. tostring(sent))) .. ' ' .. text)
+  if called and sent then
+    damageLast, damageDue, damageHitAt = levels, false, nil
+    damageNextAt = now + DAMAGE_MIN_GAP
+  end
+end
+
 askNow()
 if ac.onChatMessage then
-  ac.onChatMessage(function(message) onChat(message) end)
+  ac.onChatMessage(function(message) return onChat(message) end)
+end
+if ac.onCarCollision then
+  pcall(ac.onCarCollision, 0, function() damageHitAt = os.preciseClock() + DAMAGE_AFTER_HIT end)
 end
 ac.onSessionStart(function()
+  damageDue = true
+  flippedFor = 0
   redFlagLeft = 0
   samples = {}
   vehicle = {}
@@ -180,6 +284,7 @@ end)
 
 function script.update(dt)
   if redFlagLeft > 0 then redFlagLeft = math.max(0, redFlagLeft - dt) end
+  pcall(reportDamage, dt) -- A damage field that this CSP version does not have must not stop the laps.
   -- The lap timer runs until the car crosses the line, also through a crash and a pit stop:
   -- that is one long lap. When the timer goes back, AC starts a new lap. If the lap-completed
   -- event comes next, it uses these samples. Otherwise (for example a return to the pits in

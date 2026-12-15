@@ -11,6 +11,7 @@ import struct
 import sys
 import threading
 import time
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from types import SimpleNamespace
@@ -89,7 +90,7 @@ def settings(tmp_path, url="http://127.0.0.1:9"):
     results = tmp_path / "results"
     logs = tmp_path / "logs"
     results.mkdir()
-    logs.mkdir()
+    logs.mkdir(exist_ok=True)
     return pc.Settings(
         app_url=url,
         key="pcc_test",
@@ -184,8 +185,9 @@ def test_events_go_in_batches_once(tmp_path, fake_app):
     assert state.unsent_events(10) == []
 
 
-def car_update(car_id, x, z, n):
-    return struct.pack("<BB3f3fBHf", pc.CAR_UPDATE, car_id, x, 0, z, 0, 0, 0, 3, 7000, n)
+def car_update(car_id, x, z, n, speed_kmh=0.0):
+    velocity = (speed_kmh / 3.6, 0, 0)
+    return struct.pack("<BB3f3fBHf", pc.CAR_UPDATE, car_id, x, 0, z, *velocity, 3, 7000, n)
 
 
 def new_session():
@@ -1296,7 +1298,7 @@ def test_a_first_lap_crash_restarts_after_the_red_flag_countdown(tmp_path):
     assert chats[0] == "BANDERA ROJA: reinicio en 10 s. choque entre autos: Driver 04 y Driver 08"
     assert [c.split(" s.")[0][-2:].strip() for c in chats] == ["10", "5", "3", "2", "1"]
     assert sent[-1] == bytes([pc.RESTART_SESSION])
-    assert len(r.slept) == 10
+    assert len(r.slept) == 15  # 5 s before the red flag after a crash, then 10 s to the restart.
     # The restart and its cause were stored, and the upload started, before the restart.
     assert "auto_restart" in r.uploaded[0]
     stored = [json.loads(b) for _, _, b in r.state.unsent_events(100)]
@@ -1305,6 +1307,7 @@ def test_a_first_lap_crash_restarts_after_the_red_flag_countdown(tmp_path):
     assert restart["data"]["guid"] == "76561190000000004"
     assert restart["data"]["other"]["guid"] == "76561190000000008"
     assert restart["data"]["seconds_after_start"] == 15.0
+    assert restart["data"]["wait_seconds"] == 5
     assert r.kinds()[-1] == "auto_restart_sent"
 
 
@@ -1353,7 +1356,14 @@ def test_one_restart_for_each_start_and_a_new_start_can_restart_again(tmp_path):
 
 def test_turning_it_off_during_the_countdown_cancels_the_restart(tmp_path):
     r = Restarts(tmp_path)
-    r.restarter.sleep = lambda seconds: pc.AUTO_RESTART.clear()  # Off after the first second.
+    calls = []
+
+    def sleep(seconds):
+        calls.append(seconds)
+        if len(calls) == 6:  # The first second after the red flag of a crash.
+            pc.AUTO_RESTART.clear()
+
+    r.restarter.sleep = sleep
     r.feed(race_session(), 1000.0)
     r.feed(crash(speed=80.0), 1010.0)
     sent = r.sent()
@@ -1361,6 +1371,89 @@ def test_turning_it_off_during_the_countdown_cancels_the_restart(tmp_path):
     assert chat_text(sent[-1]) == "BANDERA ROJA: reinicio cancelado"
     assert r.kinds()[-1] == "auto_restart_cancelled"
     pc.AUTO_RESTART.set()
+
+
+def test_turning_it_off_before_the_red_flag_cancels_with_no_message(tmp_path):
+    r = Restarts(tmp_path)
+    r.restarter.sleep = lambda seconds: pc.AUTO_RESTART.clear()  # Off in the wait after a crash.
+    r.feed(race_session(), 1000.0)
+    r.feed(crash(speed=80.0), 1010.0)
+    assert r.sent() == []  # The drivers never saw a red flag, so there is nothing to cancel.
+    assert r.kinds()[-1] == "auto_restart_cancelled"
+    pc.AUTO_RESTART.set()
+
+
+def test_a_crash_waits_5_seconds_for_the_red_flag_and_a_false_start_does_not(tmp_path):
+    r = Restarts(tmp_path)
+    r.restarter.drivers = r.listener.drivers
+    sent_at_sleep = []
+    r.restarter.sleep = lambda seconds: sent_at_sleep.append(len(r.sent()))
+    r.feed(connection(car_id=3), 990.0)
+    r.feed(race_session(), 1000.0)
+    r.feed(crash(speed=80.0), 1010.0)
+    # Five seconds with no message, then the red flag, then 10 seconds to the restart.
+    assert sent_at_sleep == [0] * 5 + [1, 1, 1, 1, 1, 2, 2, 3, 4, 5]  # Messages at 10 5 3 2 1.
+    assert r.sent()[-1] == bytes([pc.RESTART_SESSION])
+
+    sent_at_sleep.clear()
+    r.feed(race_session(), 1100.0)
+    before = len(r.sent())
+    jump = {"type": "newPenalty", "penalty": {"cause": "jump"}, "driver": {"carId": 3}}
+    assert r.restarter.on_real_penalty_event(jump, 1110.0)
+    r.restarter.thread.join(5)
+    assert len(sent_at_sleep) == 10  # No wait: the red flag is at once.
+    assert sent_at_sleep[0] == before + 1
+
+
+def test_a_false_start_just_before_the_lights_restarts_but_a_crash_does_not(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(elapsed_ms=-5000), 1000.0)  # The lights go green at 1005.
+    r.feed(crash(speed=80.0), 1004.0)
+    assert r.sent() == []
+    jump = {"type": "newPenalty", "penalty": {"cause": "jump"}, "driver": {"carId": 3}}
+    assert r.restarter.on_real_penalty_event(jump, 1004.0)
+    r.restarter.thread.join(5)
+    stored = [json.loads(b) for _, _, b in r.state.unsent_events(100)]
+    assert (
+        next(e for e in stored if e["kind"] == "auto_restart")["data"]["seconds_after_start"] == 0
+    )
+
+
+def grid(r, now, cars=(3, 7), n=0.98):
+    for car_id in cars:
+        r.feed(car_update(car_id, 0, 0, n), now)
+
+
+def test_the_window_closes_when_the_first_car_did_90_percent_of_the_lap(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(elapsed_ms=-5000), 1000.0)
+    grid(r, 1001.0)  # The cars wait before the line, at 98 %: that is not progress.
+    grid(r, 1006.0, n=0.02)  # The lights went green. The cars crossed the line.
+    grid(r, 1040.0, n=0.5)
+    assert r.restarter.window_open(1041.0)
+    r.feed(car_update(3, 0, 0, 0.89), 1100.0)
+    assert r.restarter.window_open(1100.5)  # A long track: after 120 s, with positions, still open.
+    r.feed(car_update(3, 0, 0, 0.91), 1101.0)
+    r.feed(crash(speed=80.0), 1102.0)
+    assert r.sent() == []
+    assert not r.restarter.window_open(1102.0)
+
+    # The next start has its own window.
+    r.feed(race_session(elapsed_ms=-5000), 1200.0)
+    grid(r, 1201.0)
+    grid(r, 1206.0, n=0.03)
+    r.feed(crash(speed=80.0), 1210.0)
+    assert r.sent()[-1] == bytes([pc.RESTART_SESSION])
+
+
+def test_without_positions_the_window_stays_the_first_lap_and_the_time_limit(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), 1000.0)
+    assert r.restarter.window_open(1119.0)
+    assert not r.restarter.window_open(1121.0)
+    r.feed(race_session(), 2000.0)
+    r.feed(lap_done(), 2090.0)
+    assert not r.restarter.window_open(2091.0)
 
 
 def test_the_restart_happens_also_when_the_app_does_not_answer(tmp_path):
@@ -1401,22 +1494,19 @@ def test_real_penalty_cut_penalties_and_false_starts_restart(tmp_path):
     r = Restarts(tmp_path)
     logs = tmp_path / "logs"
     old = logs / "race_penalty_20261011_185400.log"
-    old.write_text(
-        "2026-10-11 19:24:31.697888: New penalty - Car ID: 3 - Name: Old - GUID: 1 - Penalty: DT - Cause: jump\n"  # noqa: E501
-    )
+    old.write_text(stamped(T0 - 60, JUMP))
     watcher = pc.PenaltyLogWatcher(logs, r.restarter)
-    watcher.poll(1000.0, first=True)  # An old log: its lines do not count.
-    r.feed(race_session(), 1000.0)
+    watcher.poll(T0, first=True)  # An old log: its lines do not count.
+    r.feed(race_session(), T0)
     new = logs / "race_penalty_20261011_185506.log"
-    new.write_bytes(
-        b"2026-10-11 19:24:31.697888: New penalty - Car ID: 3 - Name: Driver 04 - GUID: 7656 - Penalty: DT - Cau"  # noqa: E501
-    )
+    line = stamped(T0 + 5, JUMP).encode()
+    new.write_bytes(line[:80])
     age(old, 60)
-    watcher.poll(1005.0)
+    watcher.poll(T0 + 5)
     assert r.sent() == []  # Half a line waits.
     with new.open("ab") as handle:
-        handle.write(b"se: jump - Other: ['0'] - Lap: 1\n")
-    watcher.poll(1006.0)
+        handle.write(line[80:])
+    watcher.poll(T0 + 6)
     r.restarter.thread.join(5)
     assert "largada en falso: Driver 04" in chat_text(r.sent()[0])
     assert r.sent()[-1] == bytes([pc.RESTART_SESSION])
@@ -1441,6 +1531,7 @@ def test_auto_restart_settings_load_with_defaults(tmp_path):
     s = pc.Settings.load(config)
     assert (s.auto_restart, s.restart_min_impact_kmh, s.restart_window_seconds) == (True, 30.0, 120)
     assert s.restart_countdown_seconds == 10
+    assert (s.restart_window_percent, s.restart_crash_delay_seconds) == (90, 5)
 
 
 def test_a_steam_name_cannot_fake_a_false_start(tmp_path):
@@ -1485,3 +1576,501 @@ def test_a_steam_name_cannot_fake_a_false_start(tmp_path):
         if json.loads(b)["kind"] == "auto_restart"
     )
     assert (restart["data"]["guid"], restart["data"]["name"]) == ("76561190000000004", "Driver 04")
+
+
+class FakeRealPenalty:
+    """The two UDP ports of Real Penalty. It answers an admin command with the event of the
+    command, after it ignores the first `ignored` ones."""
+
+    def __init__(self, ignored=0):
+        self.ignored = ignored
+        self.commands = []
+        self.subscriber = None
+        self.interface, self.plugin = (
+            socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2)
+        )
+        for sock in (self.interface, self.plugin):
+            sock.bind(("127.0.0.1", 0))
+            sock.settimeout(5)
+
+    def link(self, drivers, on_event=None, admins=("76561190000000004",)):
+        pc.STOP.clear()
+        link = pc.RealPenaltyLink(
+            self.interface.getsockname()[1],
+            "secret",
+            self.plugin.getsockname()[1],
+            set(admins),
+            drivers,
+            on_event,
+        )
+        link.start()
+        data, self.subscriber = self.interface.recvfrom(4096)
+        assert json.loads(data) == {"request": "start", "password": "secret"}
+        self.emit({"type": "startConfirm"})
+        threading.Thread(target=self.serve, daemon=True).start()
+        return link
+
+    def emit(self, event):
+        self.interface.sendto(json.dumps(event).encode(), self.subscriber)
+
+    def serve(self):
+        while True:
+            try:
+                data = self.plugin.recv(4096)
+            except OSError:
+                return
+            assert data[0] == pc.CHAT
+            command = data[3:].decode("utf-32-le")
+            self.commands.append((data[1], command))
+            if len(self.commands) > self.ignored:
+                self.emit({"type": pc.RP_COMMANDS[command.split()[1]]})
+
+
+def test_a_real_penalty_command_goes_as_the_admin_and_repeats_until_confirmed():
+    drivers = {
+        1: {"guid": "76561190000000099"},
+        3: {"guid": "76561190000000004"},
+    }
+    rp = FakeRealPenalty(ignored=1)
+    link = rp.link(drivers)
+    assert link.command("fcyoff", attempts=3, wait=0.5)
+    assert rp.commands == [(3, "/RPADMIN fcyoff")] * 2
+
+    del drivers[3]  # The admin left: nothing goes to Real Penalty.
+    assert not link.command("fcyon", attempts=3, wait=0.5)
+    assert len(rp.commands) == 2
+
+
+def test_a_real_penalty_command_without_a_confirmation_fails():
+    rp = FakeRealPenalty(ignored=99)
+    link = rp.link({3: {"guid": "76561190000000004"}})
+    assert not link.command("scon", attempts=2, wait=0.2)
+    assert len(rp.commands) == 2
+
+
+def test_real_penalty_events_restart_and_the_countdown_gives_the_red_flag(tmp_path):
+    r = Restarts(tmp_path)
+    r.restarter.drivers = r.listener.drivers
+    flags = threading.Event()
+    r.restarter.red_flag = flags.set
+    r.feed(connection(car_id=3), 990.0)
+    r.feed(race_session(), 1000.0)
+    driver = {"carId": 3, "guid": "76561190000000099", "name": "Someone Else"}
+    speeding = {"type": "newPenalty", "penalty": {"code": "dt", "cause": "speed"}, "driver": driver}
+    assert not r.restarter.on_real_penalty_event(speeding, 1004.0)
+    assert not r.restarter.on_real_penalty_event({"type": "fcyDeployed"}, 1004.0)
+    jump = {"type": "newPenalty", "penalty": {"code": "sg5", "cause": "jump"}, "driver": driver}
+    assert r.restarter.on_real_penalty_event(jump, 1005.0)
+    r.restarter.thread.join(5)
+    assert flags.wait(5)
+    assert "largada en falso: Driver 04" in chat_text(r.sent()[0])
+    assert r.sent()[-1] == bytes([pc.RESTART_SESSION])
+
+    dsq = {"type": "dsq", "cause": "jumpStart", "driver": driver}
+    assert pc.event_trigger(dsq)["cause"] == "false_start"
+
+
+def test_the_real_penalty_link_reads_its_settings(tmp_path):
+    exe = tmp_path / "ac_penalty.exe"
+    settings_ini = tmp_path / "settings.ini"
+    settings_ini.write_text(
+        "[General]\nUDP_PORT=6969\nADMIN_PSW = secret\nexternal_interface_udp_port = \n"
+        "[Plugins_Relay]\nUDP_PORT=12001\n"
+    )
+    (tmp_path / "ac_settings.ini").write_text("[Admin]\nGUIDs = 11;22\n")
+    assert pc.RealPenaltyLink.from_exe(exe, {}) is None  # The interface is off.
+    settings_ini.write_text(settings_ini.read_text().replace("udp_port = \n", "udp_port = 53100\n"))
+    link = pc.RealPenaltyLink.from_exe(exe, {})
+    assert (link.port, link.password, link.plugin_port) == (53100, "secret", 6969)
+    assert link.admins == {"11", "22"}
+
+
+# Old lines must never restart a race (a restart minutes late, or in another session)
+
+T0 = 1_800_000_000.0  # A real-looking time: the log stamps are converted to times.
+
+
+def stamped(now, body):
+    stamp = datetime.fromtimestamp(now).strftime("%Y-%m-%d %H:%M:%S.%f")
+    return f"{stamp}: {body}\n"
+
+
+JUMP = (
+    "New penalty - Car ID: 3 - Name: Driver 04 - GUID: 7656 - Penalty: Drive Through - "
+    "Cause: jump - Other: ['0'] - Lap: 1"
+)
+
+
+def set_mtime(path, now):
+    os.utime(path, (now, now))
+
+
+def restarts_sent(r):
+    return r.sent().count(bytes([pc.RESTART_SESSION]))
+
+
+def test_an_old_log_that_is_newest_again_does_not_replay_its_lines(tmp_path):
+    """Real Penalty can write the last lines of the old log after it made the new log. Then the
+    old log is the newest again. Its old jump start must not restart the new start."""
+    r = Restarts(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    first = logs / "race_penalty_20261214_214000.log"
+    first.write_text(stamped(T0, "Type: 3"))
+    watcher = pc.PenaltyLogWatcher(logs, r.restarter)
+    watcher.poll(T0, first=True)
+    r.feed(race_session(), T0)
+    with first.open("a") as handle:
+        handle.write(stamped(T0 + 5, JUMP))
+    set_mtime(first, T0 + 5)
+    watcher.poll(T0 + 5)
+    r.restarter.thread.join(5)
+    assert restarts_sent(r) == 1  # The jump start of the first start restarted it.
+
+    r.feed(race_session(), T0 + 30)  # The second start.
+    second = logs / "race_penalty_20261214_214030.log"
+    second.write_text(stamped(T0 + 30, "Type: 3"))
+    set_mtime(second, T0 + 30)
+    watcher.poll(T0 + 31)
+    with first.open("a") as handle:  # The end of the old log comes late.
+        handle.write(stamped(T0 + 31, "End session"))
+    set_mtime(first, T0 + 32)
+    watcher.poll(T0 + 33)  # The old log is the newest again.
+    set_mtime(second, T0 + 34)
+    watcher.poll(T0 + 35)  # And the new log again.
+    r.restarter.thread.join(5)
+    assert restarts_sent(r) == 1
+
+
+def test_a_log_line_that_is_not_fresh_never_restarts(tmp_path):
+    r = Restarts(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    watcher = pc.PenaltyLogWatcher(logs, r.restarter)
+    watcher.poll(T0, first=True)
+    r.feed(race_session(), T0)
+    path = logs / "race_penalty_20261214_214000.log"
+    # A line that was written late, or came back (for example after the program ran again).
+    path.write_text(stamped(T0 - 90, JUMP) + stamped(T0 + 600, JUMP))
+    watcher.poll(T0 + 5)
+    assert r.restarter.thread is None
+    assert r.sent() == []
+    with path.open("a") as handle:
+        handle.write(stamped(T0 + 6, JUMP))  # A fresh one counts.
+    watcher.poll(T0 + 6)
+    r.restarter.thread.join(5)
+    assert restarts_sent(r) == 1
+
+
+def test_a_log_that_was_there_before_the_collector_started_is_never_replayed(tmp_path):
+    r = Restarts(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir(exist_ok=True)
+    older = logs / "race_penalty_20261214_213000.log"
+    newer = logs / "race_penalty_20261214_214000.log"
+    older.write_text(stamped(T0, JUMP))
+    newer.write_text(stamped(T0, "Type: 3"))
+    set_mtime(older, T0)
+    set_mtime(newer, T0 + 1)
+    watcher = pc.PenaltyLogWatcher(logs, r.restarter)
+    watcher.poll(T0 + 2, first=True)
+    r.feed(race_session(), T0 + 2)
+    set_mtime(older, T0 + 5)  # The older log is the newest for a moment.
+    watcher.poll(T0 + 6)
+    assert r.restarter.thread is None
+
+
+def test_a_countdown_that_runs_into_a_new_session_never_restarts_it(tmp_path):
+    endings = (race_session(), bytes([pc.END_SESSION]) + stringw("race.json"))
+    for number, ending in enumerate(endings):
+        folder = tmp_path / str(number)
+        folder.mkdir()
+        r = Restarts(folder)
+        calls = []
+
+        def sleep(seconds, r=r, calls=calls, ending=ending):
+            calls.append(seconds)
+            if len(calls) == 8:  # Seconds into the countdown: the session ends or a new one starts.
+                r.listener.handle(ending, "127.0.0.1", now=T0 + 100)
+
+        r.restarter.sleep = sleep
+        r.feed(race_session(), T0)
+        r.feed(crash(speed=80.0), T0 + 10)
+        assert restarts_sent(r) == 0
+        assert r.kinds()[-1] == "auto_restart_cancelled"
+
+
+def test_a_countdown_that_runs_much_longer_than_planned_never_restarts(tmp_path):
+    r = Restarts(tmp_path)
+    times = iter([T0, T0 + 3600, T0 + 3600, T0 + 3600, T0 + 3600])  # The PC slept for an hour.
+    r.restarter.clock = lambda: next(times)
+    r.feed(race_session(), T0)
+    r.feed(crash(speed=80.0), T0 + 10)
+    assert restarts_sent(r) == 0
+    assert r.kinds()[-1] == "auto_restart_cancelled"
+
+
+def test_a_cut_penalty_waits_5_seconds_for_the_red_flag_like_a_crash(tmp_path):
+    r = Restarts(tmp_path)
+    sent_at_sleep = []
+    r.restarter.sleep = lambda seconds: sent_at_sleep.append(len(r.sent()))
+    r.feed(race_session(), T0)
+    cut = {"type": "newPenalty", "penalty": {"cause": "cutting"}, "driver": {"carId": 3}}
+    assert r.restarter.on_real_penalty_event(cut, T0 + 10)
+    r.restarter.thread.join(5)
+    assert sent_at_sleep[:6] == [0] * 5 + [1]  # 5 seconds with no red flag, then the red flag.
+    assert len(sent_at_sleep) == 15
+    assert restarts_sent(r) == 1
+
+
+# Judging a hit: damage reports, speed lost, and cars outside the track
+
+
+def chat_in(car_id, text):
+    return bytes([pc.CHAT, car_id]) + stringw(text)
+
+
+def damage_msg(body="0000", wheels="0000", engine=0, gearbox=0, out=0, flipped=0):
+    return f"PDK1;{body};{wheels};{engine};{gearbox};{out};0,0,0,0,0,0,0,0,0,0;{flipped}"
+
+
+def during_wait(r, *items):
+    """The evidence that arrives while the collector waits after a hit: (packet, time) pairs."""
+    fed = []
+
+    def sleep(seconds):
+        r.slept.append(seconds)
+        if not fed:
+            fed.append(True)
+            for packet, at in items:
+                r.listener.handle(packet, "127.0.0.1", now=at)
+
+    r.restarter.sleep = sleep
+
+
+LAG = 2.0  # The collision event of the AC server comes about 2 seconds after the impact.
+
+
+def speeds(car_id, before, after, impact):
+    """Position packets from 1 second before to 1 second after an impact: (packet, time)."""
+    first = [(car_update(car_id, 0, 0, 0.3, before), impact - 1.0 + i * 0.2) for i in range(5)]
+    later = [(car_update(car_id, 0, 0, 0.3, after), impact + i * 0.2) for i in range(1, 6)]
+    return first + later
+
+
+def hit(r, car_id=3, other=7, at=T0 + 10, before=150.0, after=145.0, reports=(), later=()):
+    """A collision event at `at`, for an impact LAG seconds before it. As in a real race, the
+    speeds around the impact and the damage reports (car, message) come before the event.
+    later: more evidence, (packet, time), that comes while the collector waits after the event."""
+    impact = at - LAG
+    for packet, when in speeds(car_id, before, after, impact):
+        r.listener.handle(packet, "127.0.0.1", now=when)
+    for car, message in reports:
+        r.listener.handle(chat_in(car, message), "127.0.0.1", now=impact + 0.4)
+    during_wait(r, *later)
+    r.feed(crash(car_id=car_id, other=other, speed=80.0), at)
+
+
+def test_the_damage_report_is_read_and_anything_else_is_not():
+    report = pc.parse_damage(damage_msg(body="0120", wheels="1000", engine=2, out=3))
+    assert report["levels"] == [0, 1, 2, 0, 1, 0, 0, 0, 2, 0]
+    assert report["out"] == 3
+    for bad in (
+        "hola",
+        "PDK1;",
+        "PDK1;01;00;0;0;0",
+        "PDK1;0120;1000;9;0;0;",
+        "PDK1;0120;1000;2;0;x;",
+    ):
+        assert pc.parse_damage(bad) is None
+
+
+def test_chat_messages_are_never_stored_and_only_damage_reports_are_kept(tmp_path):
+    r = Restarts(tmp_path)
+    assert r.listener.handle(chat_in(3, "hola, buena carrera"), "127.0.0.1", now=T0) is None
+    assert r.listener.handle(chat_in(3, damage_msg(wheels="0100")), "127.0.0.1", now=T0) is None
+    assert r.kinds() == []  # Nothing for the app.
+    assert list(r.restarter.reports) == [3]
+    assert len(r.restarter.reports[3]) == 1
+
+
+def test_which_new_damage_is_a_heavy_hit():
+    def heavy(before, after):
+        return pc.heavy_damage(pc.new_damage(before, after))
+
+    clean = [0] * 10
+    assert heavy(clean, [0, 0, 0, 0, 0, 1, 0, 0, 0, 0])  # A wheel with yellow damage.
+    assert heavy(clean, [0, 0, 0, 0, 0, 0, 0, 0, 3, 0])  # A red engine.
+    assert heavy(clean, [0, 0, 0, 0, 0, 0, 0, 0, 0, 3])  # A red gearbox.
+    assert heavy(clean, [2, 2, 2, 0, 0, 0, 0, 0, 0, 0])  # A lot of orange.
+    assert heavy(clean, [3, 2, 2, 0, 0, 0, 0, 0, 0, 0])  # A red side counts with other parts.
+    assert not heavy(clean, [0, 0, 0, 3, 0, 0, 0, 0, 0, 0])  # A red side alone: no.
+    assert not heavy(clean, [3, 0, 3, 0, 0, 0, 0, 0, 0, 0])  # Two red sides: still no.
+    assert not heavy(clean, [2, 2, 0, 0, 0, 0, 0, 0, 0, 0])  # Two orange: not yet.
+    assert not heavy(clean, [1, 1, 1, 1, 0, 0, 0, 0, 1, 1])  # Only yellow, no wheel.
+    old = [0, 0, 0, 0, 0, 1, 0, 0, 0, 0]
+    assert not heavy(old, old)  # Damage from before the hit does not count.
+    assert heavy(old, [0, 0, 0, 0, 0, 1, 1, 0, 0, 0])  # But a second wheel does.
+
+
+def test_a_light_hit_gets_no_red_flag_and_the_window_stays_open(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(connection(car_id=3), T0 - 10)
+    r.feed(race_session(), T0)
+    hit(r, reports=[(3, damage_msg()), (7, damage_msg())])
+    assert r.sent() == []  # No red flag, no restart, no message.
+    assert r.kinds()[-1] == "auto_restart_dismissed"
+    assert "auto_restart" not in r.kinds()
+    assert not r.restarter.busy
+    # The next hit, with a wheel that got damaged, does get the red flag.
+    hit(r, at=T0 + 30, reports=[(3, damage_msg(wheels="0100"))])
+    assert restarts_sent(r) == 1
+    stored = [json.loads(b) for _, _, b in r.state.unsent_events(100)]
+    restart = next(e for e in stored if e["kind"] == "auto_restart")
+    assert restart["data"]["assessment"] == {"reason": "damage", "cars": {"3": "damage"}}
+    assert datetime.fromisoformat(restart["at"]).timestamp() == pytest.approx(T0 + 30)
+
+
+def test_the_damage_that_came_before_the_event_counts_as_new(tmp_path):
+    # The report comes about 1.6 seconds before the event, and the earlier report is older than
+    # the lookback: the damage is new. This is the order of a real race.
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    r.feed(chat_in(3, damage_msg()), T0 + 1)
+    hit(r, at=T0 + 10, reports=[(3, damage_msg(wheels="1000"))])
+    assert restarts_sent(r) == 1
+
+
+def test_old_damage_does_not_make_a_new_light_hit_heavy(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    r.feed(chat_in(3, damage_msg(wheels="0100")), T0 + 2)  # The wheel was damaged before.
+    hit(r, reports=[(3, damage_msg(wheels="0100"))])
+    assert r.sent() == []
+
+
+def test_a_red_body_side_alone_is_not_a_heavy_hit(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    hit(r, reports=[(3, damage_msg(body="0003"))])
+    assert r.sent() == []
+    assert r.kinds()[-1] == "auto_restart_dismissed"
+    hit(r, at=T0 + 30, reports=[(3, damage_msg(body="3220"))])  # With 2 orange parts: yes.
+    assert restarts_sent(r) == 1
+
+
+def test_a_hit_that_slows_the_car_down_a_lot_is_heavy(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    hit(r, before=135.0, after=75.0)  # 60 km/h lost in a second.
+    assert restarts_sent(r) == 1
+    r.feed(race_session(), T0 + 100)
+    hit(r, at=T0 + 110, before=150.0, after=110.0)  # 40 km/h lost: a normal braking.
+    assert restarts_sent(r) == 1
+
+
+def test_the_speed_drop_before_the_event_is_found(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    hit(r, before=120.0, after=5.0)  # The car stopped about 2 seconds before the event.
+    assert restarts_sent(r) == 1
+    stored = [json.loads(b) for _, _, b in r.state.unsent_events(100)]
+    restart = next(e for e in stored if e["kind"] == "auto_restart")
+    assert restart["data"]["assessment"]["reason"] == "speed_loss"
+
+
+def test_a_car_outside_the_track_is_in_the_way_even_after_a_light_hit(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    hit(r, reports=[(3, damage_msg(out=2))])  # Two wheels on the grass: it can drive on.
+    assert r.sent() == []
+    hit(r, at=T0 + 30, reports=[(3, damage_msg(out=3))])
+    assert restarts_sent(r) == 1
+
+
+def test_a_second_car_in_the_same_incident_counts(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    # Car 3 is fine. Car 5 hits the wall 1 second later, in the same wait, with a bent wheel.
+    later = [
+        (crash(car_id=5, speed=30.0, env=True), T0 + 11),
+        (chat_in(5, damage_msg(wheels="1000")), T0 + 11.3),
+    ]
+    hit(r, reports=[(3, damage_msg())], later=later)
+    assert restarts_sent(r) == 1
+    assert len([k for k in r.kinds() if k == "auto_restart"]) == 1  # One incident, one restart.
+
+
+def test_with_no_damage_report_and_no_speed_the_impact_speed_of_the_event_decides(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    r.feed(crash(speed=20.0), T0 + 10)
+    assert r.sent() == []
+    r.feed(crash(speed=45.0), T0 + 20)
+    assert restarts_sent(r) == 1
+
+
+def test_one_packet_that_raises_does_not_stop_the_listener(tmp_path):
+    r = Restarts(tmp_path)
+
+    def broken(*args, **kwargs):
+        raise TypeError("a bug")
+
+    r.restarter.on_position = broken
+    r.listener.handle_safely(car_update(3, 0, 0, 0.3, 100.0), "127.0.0.1")  # Does not raise.
+    r.listener.handle_safely(race_session(), "127.0.0.1")
+    assert "session_started" in r.kinds()  # The next packet still works.
+
+
+# A car that flipped
+
+
+def test_the_flip_flag_of_the_report_is_read_and_an_old_report_has_none():
+    assert pc.parse_damage(damage_msg(flipped=1))["flipped"] is True
+    assert pc.parse_damage(damage_msg(flipped=0))["flipped"] is False
+    old = "PDK1;0000;0000;0;0;0;0,0,0,0,0,0,0,0,0,0"  # A script before the flip flag.
+    assert pc.parse_damage(old)["flipped"] is False
+
+
+def test_a_flipped_car_is_a_heavy_hit_even_with_no_damage_and_no_speed_loss(tmp_path):
+    # The judge: a flipped car is heavy with no damage and no speed lost.
+    flipped = {"levels": [0] * 10, "out": 0, "raw": "", "flipped": True}
+    upright = {**flipped, "flipped": False}
+    assert pc.judge_car(T0, [(T0 + 1, flipped)], [], 50.0) == ("flipped", True)
+    assert pc.judge_car(T0, [(T0 + 1, upright)], [], 50.0) == (None, True)
+    # In a race the flip report comes before the collision event, and it starts the red flag.
+    # The collision event after it is the same incident: one restart.
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    hit(r, reports=[(3, damage_msg(flipped=1))])
+    assert restarts_sent(r) == 1
+    assert r.kinds().count("auto_restart") == 1
+    stored = [json.loads(b) for _, _, b in r.state.unsent_events(100)]
+    assert next(e for e in stored if e["kind"] == "auto_restart")["data"]["cause"] == "flip"
+
+
+def test_a_roll_with_no_collision_event_gets_the_red_flag_after_5_seconds(tmp_path):
+    r = Restarts(tmp_path)
+    r.restarter.drivers = r.listener.drivers
+    sent_at_sleep = []
+    r.restarter.sleep = lambda seconds: sent_at_sleep.append(len(r.sent()))
+    r.feed(connection(car_id=3), T0 - 10)
+    r.feed(race_session(), T0)
+    r.feed(chat_in(3, damage_msg(flipped=1)), T0 + 20)  # A cliff: no collision event.
+    r.restarter.thread.join(5)
+    assert sent_at_sleep[:6] == [0] * 5 + [1]  # 5 seconds with no red flag, then the red flag.
+    assert restarts_sent(r) == 1
+    assert "auto volcado: Driver 04" in chat_text(r.sent()[0])
+    stored = [json.loads(b) for _, _, b in r.state.unsent_events(100)]
+    assert next(e for e in stored if e["kind"] == "auto_restart")["data"]["cause"] == "flip"
+
+
+def test_a_flip_after_the_first_lap_or_an_upright_car_does_nothing(tmp_path):
+    r = Restarts(tmp_path)
+    r.feed(race_session(), T0)
+    r.feed(chat_in(3, damage_msg(flipped=0)), T0 + 20)
+    assert r.restarter.thread is None
+    r.feed(lap_done(), T0 + 90)  # The first lap is over.
+    r.feed(chat_in(3, damage_msg(flipped=1)), T0 + 100)
+    assert r.restarter.thread is None
+    assert r.sent() == []

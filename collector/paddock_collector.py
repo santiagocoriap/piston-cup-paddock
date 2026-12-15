@@ -13,6 +13,9 @@ Safety rules:
   for car positions (REALTIMEPOS_INTERVAL). With auto_restart on: the chat messages of the red
   flag and the restart of the race session, after a crash, a cut penalty, or a false start in
   the first lap of a race (see "Automatic restarts"). It never sends any other command.
+- It gives Real Penalty one command by itself: the red flag of an automatic restart (see "The
+  Real Penalty server interface"). It does this only when the Real Penalty settings turn the
+  interface on.
 - It keeps a copy of each file and each event in its own spool folder first. An app outage
   only delays the upload. The game server never waits for the collector.
 - It accepts UDP packets only from this computer (127.0.0.1 or ::1).
@@ -41,6 +44,7 @@ import io
 import json
 import logging
 import logging.handlers
+import math
 import os
 import re
 import shutil
@@ -55,13 +59,14 @@ import urllib.error
 import urllib.request
 import uuid
 import zlib
+from collections import Counter
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 log = logging.getLogger("paddock_collector")
 
-VERSION = "1.10.1"
+VERSION = "1.11.0"
 UPDATE_SECONDS = 24 * 3600
 SHORTCUT_NAME = "Iniciar Paddock.lnk"
 # Only one collector runs on a PC: the second one cannot take this local port, and it stops.
@@ -84,6 +89,7 @@ CLIENT_EVENT = 130
 CE_COLLISION_WITH_CAR = 10
 CE_COLLISION_WITH_ENV = 11
 REALTIMEPOS_INTERVAL = 200
+CHAT = 57
 BROADCAST_CHAT = 203
 RESTART_SESSION = 208
 RACE = 3  # The session type of a race in NEW_SESSION.
@@ -125,8 +131,19 @@ class Settings:
     stop_after_minutes: int = 15
     # Automatic restarts (see "Automatic restarts"). The tray menu can turn them on and off.
     auto_restart: bool = True
+    # The impact speed of the UDP event is not a good measure of a hit. It counts only when a hit
+    # has no damage report and no car speed (see "Automatic restarts").
     restart_min_impact_kmh: float = 30.0
+    # A car that loses this much speed within a second of a hit had a heavy hit. Needs positions.
+    restart_min_speed_loss_kmh: float = 50.0
+    # The restart window closes when the first car has done this part of lap 1 (needs the car
+    # positions). Without positions, it closes at restart_window_seconds after the start.
+    restart_window_percent: int = 90
     restart_window_seconds: int = 120
+    # After a crash or a cut penalty, the collector waits this long before the red flag. Only a
+    # false start gets the red flag at once.
+    restart_crash_delay_seconds: int = 5
+    # From the red flag to the restart.
     restart_countdown_seconds: int = 10
     # collector.ini. A push to another preset saves the new preset there.
     config_path: Path | None = None
@@ -159,7 +176,16 @@ class Settings:
             stop_after_minutes=max(0, collector.getint("stop_after_minutes", 15)),
             auto_restart=collector.getboolean("auto_restart", True),
             restart_min_impact_kmh=max(0.0, collector.getfloat("restart_min_impact_kmh", 30.0)),
+            restart_min_speed_loss_kmh=max(
+                0.0, collector.getfloat("restart_min_speed_loss_kmh", 50.0)
+            ),
+            restart_window_percent=max(
+                10, min(100, collector.getint("restart_window_percent", 90))
+            ),
             restart_window_seconds=max(0, collector.getint("restart_window_seconds", 120)),
+            restart_crash_delay_seconds=max(
+                0, min(30, collector.getint("restart_crash_delay_seconds", 5))
+            ),
             restart_countdown_seconds=max(
                 3, min(60, collector.getint("restart_countdown_seconds", 10))
             ),
@@ -2208,11 +2234,17 @@ def parse_packet(data: bytes, drivers: dict[int, dict]) -> dict | None:
     if packet == CAR_UPDATE:
         car_id = reader.byte()
         x, _y, z = reader.vec3()
-        reader.vec3()  # velocity
+        vx, vy, vz = reader.vec3()  # velocity, in m/s
         reader.byte()  # gear
         reader.uint16()  # rpm
         spline = reader.single()
-        return {"kind": "car_update", "data": {"car_id": car_id, "x": x, "z": z, "n": spline}}
+        speed = round(math.sqrt(vx * vx + vy * vy + vz * vz) * 3.6, 1)
+        return {
+            "kind": "car_update",
+            "data": {"car_id": car_id, "x": x, "z": z, "n": spline, "speed_kmh": speed},
+        }
+    if packet == CHAT:
+        return {"kind": "chat", "data": {"car_id": reader.byte(), "message": reader.stringw()}}
     if packet == END_SESSION:
         return {"kind": "session_ended", "data": {"result_file": reader.stringw()}}
     if packet == CLIENT_LOADED:
@@ -2238,6 +2270,7 @@ class EventListener(threading.Thread):
         self.run_id = run_id
         self.live = LIVE_CARS if live is None else live  # For the Real Penalty web filter.
         self.restarter = restarter
+        self.real_penalty: RealPenaltyLink | None = None
         self.seq = 0
         self.store_lock = threading.Lock()  # The restart countdown also stores events.
         self.drivers: dict[int, dict] = {}
@@ -2312,9 +2345,18 @@ class EventListener(threading.Thread):
         if event is None:
             return None
         now = time.time() if now is None else now
+        if event["kind"] == "chat":
+            # The damage reports of the drivers come as chat messages. A chat message is private:
+            # the collector never stores it and never sends it to the app.
+            if self.restarter is not None:
+                self.restarter.on_chat(event["data"]["car_id"], event["data"]["message"], now)
+            return None
         if event["kind"] == "car_update":
             self.live.position(event["data"]["car_id"], now)
             self.add_position(event["data"], now)
+            if self.restarter is not None:
+                data = event["data"]
+                self.restarter.on_position(data["car_id"], data["n"], now, data["speed_kmh"])
             return event
         if event["kind"] == "connected":
             self.live.connected(event["data"]["car_id"], event["data"]["guid"])
@@ -2328,6 +2370,8 @@ class EventListener(threading.Thread):
         self._store(event)
         if event["kind"] == "session_started":
             self.request_positions()
+            if self.real_penalty is not None:
+                self.real_penalty.subscribe()  # Real Penalty can have started again.
         if self.restarter is not None:
             # After the store: the event of the incident goes to the app before the restart.
             self.restarter.on_event(event, now)
@@ -2348,7 +2392,178 @@ class EventListener(threading.Thread):
                 continue
             except OSError:
                 continue  # Windows can report a closed remote port here. It is harmless.
+            self.handle_safely(data, source)
+
+    def handle_safely(self, data: bytes, source: str) -> None:
+        """One packet that raises must not stop the listener for the rest of the race."""
+        try:
             self.handle(data, source)
+        except Exception:
+            log.exception("UDP event error")
+
+
+# The Real Penalty server interface
+#
+# Real Penalty sends its events (penalties, pit lane, flags) to each program that subscribes on
+# external_interface_udp_port, with ADMIN_PSW as the password. The interface takes no commands.
+# For a command, the collector sends Real Penalty a chat event of the AC server on its plugin
+# port, as if the car of an admin typed "/RPADMIN <command>". So an admin of Real Penalty
+# ([Admin] GUIDs in ac_settings.ini) must be on the server.
+#
+# Real Penalty ignores some commands with no message, for example fcyoff just after the yellow
+# starts. So the collector waits for the event of the command, and sends the command again.
+# The safety car, the full course yellow, and the VSC work only in a race. The VSC also needs a
+# reference lap.
+
+# Each command and the event that confirms it.
+RP_COMMANDS = {
+    "redflag": "redFlag",
+    "scon": "scDeployed",
+    "scoff": "scThisLap",
+    "fcyon": "fcyDeployed",
+    "fcyoff": "fcyEnding",
+    "vscon": "vscDeployed",
+    "vscoff": "vscEnding",
+}
+RP_SUBSCRIBE_SECONDS = 5.0  # Between two requests, until Real Penalty answers.
+
+
+def admin_command(car_id: int, command: str) -> bytes:
+    """The chat event of the AC server for an admin command that the car typed."""
+    text = f"/RPADMIN {command}"
+    return struct.pack("<BBB", CHAT, car_id, len(text)) + text.encode("utf-32-le")
+
+
+class RealPenaltyLink(threading.Thread):
+    """Gets the events of Real Penalty and gives it commands. drivers maps car IDs to the
+    driver, from the server events. on_event(event, now) gets each event of Real Penalty."""
+
+    def __init__(
+        self,
+        port: int,
+        password: str,
+        plugin_port: int,
+        admins: set[str],
+        drivers: dict[int, dict],
+        on_event=None,
+    ):
+        super().__init__(daemon=True, name="rp-interface")
+        self.port = port
+        self.password = password
+        self.plugin_port = plugin_port
+        self.admins = admins
+        self.drivers = drivers
+        self.on_event = on_event
+        self.confirmed = False
+        self.admin_cars: dict[str, int] = {}  # GUID -> car ID, from the Real Penalty events.
+        self.counts: Counter[str] = Counter()  # The events of each type so far.
+        self.changed = threading.Condition()
+        self.sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.settimeout(1.0)
+
+    @classmethod
+    def from_exe(cls, exe: Path, drivers: dict[int, dict], on_event=None) -> RealPenaltyLink | None:
+        """The link for the settings of this Real Penalty, or None when the interface is off."""
+
+        def ini(name: str) -> configparser.ConfigParser:
+            parser = configparser.ConfigParser(strict=False, interpolation=None)
+            parser.read_string(read_rp_settings(exe.parent / name)[1])
+            return parser
+
+        try:
+            settings = ini("settings.ini")
+            port = settings.getint("General", "external_interface_udp_port")
+            plugin_port = settings.getint("General", "UDP_PORT")
+            password = settings.get("General", "ADMIN_PSW", fallback="").strip()
+            guids = ini("ac_settings.ini").get("Admin", "GUIDs", fallback="")
+        except (OSError, configparser.Error, ValueError):
+            return None
+        admins = {guid.strip() for guid in guids.split(";") if guid.strip()}
+        return cls(port, password, plugin_port, admins, drivers, on_event)
+
+    def _send(self, packet: bytes, port: int) -> None:
+        try:
+            self.sock.sendto(packet, ("127.0.0.1", port))
+        except OSError as error:
+            log.warning("Cannot send to Real Penalty: %s", error)
+
+    def subscribe(self) -> None:
+        request = {"request": "start", "password": self.password}
+        self._send(json.dumps(request).encode("utf-8"), self.port)
+
+    def handle(self, data: bytes, now: float | None = None) -> None:
+        try:
+            event = json.loads(data.decode("utf-8", errors="replace"))
+            kind = str(event["type"])
+        except (ValueError, KeyError, TypeError):
+            return
+        driver = event.get("driver")
+        if isinstance(driver, dict) and driver.get("guid") in self.admins:
+            self.admin_cars[driver["guid"]] = driver.get("carId")
+        if kind == "startConfirm" and not self.confirmed:
+            log.info("Real Penalty sends its events to the collector")
+        with self.changed:
+            self.confirmed = self.confirmed or kind == "startConfirm"
+            self.counts[kind] += 1
+            self.changed.notify_all()
+        if self.on_event is not None:
+            self.on_event(event, time.time() if now is None else now)
+
+    def admin_car(self) -> int | None:
+        """The car of an admin on the server, or None."""
+        for car_id, driver in list(self.drivers.items()):
+            if driver.get("guid") in self.admins:
+                return car_id
+        # The collector started after the admin joined: the car from a Real Penalty event.
+        for car_id in list(self.admin_cars.values()):
+            if car_id is not None and car_id not in self.drivers:
+                return car_id
+        return None
+
+    def command(self, name: str, attempts: int = 6, wait: float = 5.0) -> bool:
+        """Give an admin command (a key of RP_COMMANDS). True when Real Penalty confirms it.
+        It blocks for up to attempts * wait seconds, and gives up at a new session."""
+        expected = RP_COMMANDS[name]
+        for attempt in range(attempts):
+            car_id = self.admin_car()
+            if car_id is None:
+                log.warning("Real Penalty %s not sent: no admin is on the server", name)
+                return False
+            if attempt:
+                self.subscribe()  # Real Penalty can have started again.
+            with self.changed:
+                before, session = self.counts[expected], self.counts["newSession"]
+            self._send(admin_command(car_id, name), self.plugin_port)
+            with self.changed:
+
+                def answered(before: int = before, session: int = session) -> bool:
+                    return self.counts[expected] > before or self.counts["newSession"] != session
+
+                self.changed.wait_for(answered, wait)
+                if self.counts[expected] > before:
+                    log.info("Real Penalty did %s", name)
+                    return True
+                if self.counts["newSession"] != session:
+                    return False
+        log.warning("Real Penalty did not confirm %s", name)
+        return False
+
+    def run(self) -> None:
+        next_request = 0.0
+        while not STOP.is_set():
+            if not self.confirmed and time.time() >= next_request:
+                next_request = time.time() + RP_SUBSCRIBE_SECONDS
+                self.subscribe()
+            try:
+                data, (source, _port) = self.sock.recvfrom(65535)
+            except OSError:
+                continue  # A timeout, or Real Penalty does not run yet.
+            if source in LOCAL_ADDRESSES:
+                try:
+                    self.handle(data)
+                except Exception:  # The link must keep running. The log has the details.
+                    log.exception("Real Penalty interface error")
 
 
 # Automatic restarts
@@ -2356,15 +2571,41 @@ class EventListener(threading.Thread):
 # The league rule: a crash in the first lap of a race restarts the race. The collector does the
 # restart by itself, so the admin does not have to see the crash and type the command:
 #
-# - A trigger is a collision with a car or with the track at restart_min_impact_kmh or more, a
-#   Real Penalty cut penalty, or a Real Penalty false start (a jump start penalty or DSQ).
-# - Only in a race session, from the start lights until the first car completes lap 1, and at
-#   most restart_window_seconds after the start (a long track).
+# - A trigger is a collision with a car or with the track, a Real Penalty cut penalty, or a Real
+#   Penalty false start (a jump start penalty or DSQ). There are only about 6 drivers, so a drive
+#   through for a false start is worth nothing: the race restarts instead.
+# - A collision is not enough. The impact speed of the UDP event says little (132 km/h for a car
+#   that moved at 5 km/h). So after a collision the collector waits restart_crash_delay_seconds
+#   (5) for the evidence, and then it judges the hit, for each car in it:
+#   - The damage report that paddock.lua of each driver sends as a chat message (DAMAGE_PREFIX):
+#     the new damage since before the hit. A heavy hit: a wheel with any damage (yellow or
+#     worse), a red engine or gearbox, or 3 or more orange parts (a body side counts here, but
+#     never alone).
+#   - The most speed lost in one second (positions, restart_min_speed_loss_kmh).
+#   - A car on its side or upside down (the report of the script says it): always heavy. Such a
+#     report also starts a red flag by itself, for a roll with no collision (a bump, a cliff).
+#   The collision event comes 0 to 4 seconds after the impact, so the evidence is searched in
+#   the LOOKBACK_SECONDS before the event, and in the wait after it.
+#   - A car with OFF_TRACK_WHEELS wheels or more outside the track is in the way.
+#   Only a heavy hit or a car outside the track gets a red flag. A light hit does nothing. A car
+#   with no damage report and no speed (no script, no positions) falls back to the impact speed
+#   of the event (restart_min_impact_kmh).
+# - Only in a race session, from the start lights until the first car has done
+#   restart_window_percent (90) of lap 1. That needs the car positions (request_positions).
+#   Without positions: until the first car completes lap 1, and at most restart_window_seconds
+#   after the start. The window is checked when the incident happens, not at the red flag.
+#   A false start can come just before the lights, and it counts.
+# - After a crash or a cut penalty, the collector waits restart_crash_delay_seconds (5) before
+#   the red flag. Only a false start gets the red flag at once. The restart comes
+#   restart_countdown_seconds (10) after the red flag.
 # - The collector stores the restart and its cause first, and sends it to the app during the
 #   countdown. Without the app, the restart still happens: the event stays in the spool and
 #   goes to the app later.
 # - The countdown shows a red flag: chat messages that start with RED_FLAG. The Paddock script
-#   (paddock.lua) shows them as a red flag with the countdown on the screen of each driver.
+#   (paddock.lua) shows them as a red flag with the countdown on the screen of each driver. With
+#   the Real Penalty interface on, Real Penalty also shows its red flag and plays its sound.
+# - The cut penalties and the false starts come from the Real Penalty interface, and also from
+#   its race log, for a server with the interface off.
 # - Then the collector sends RESTART_SESSION to the AC server. The new start can restart again.
 # - "Reinicio automático" in the tray menu turns it on and off. Off also stops a countdown.
 
@@ -2384,11 +2625,28 @@ JUMP_DSQ = re.compile(
     r"Car ID: (\d+) - Name: (.*) - GUID: (\d*) ---- speed: [\d.]+(?: - distance: [\d.]+)?\s*$"
 )
 PENALTY_CAUSES = {"cutting": "cut", "jump": "false_start"}
+WAIT_CAUSES = ("collision_car", "collision_env", "cut", "flip")  # These wait for the red flag.
+LOG_MAX_AGE_SECONDS = 10.0  # A log line older than this never starts a restart.
+RESTART_LATE_SECONDS = 10.0  # A restart this much later than planned is cancelled.
+LAP_START_SIDE = 0.5  # A spline position above this is before the start line, below it after.
+# The damage report of paddock.lua: "PDK1;<4 body zones>;<4 wheels>;<engine>;<gearbox>;<wheels
+# outside the track>;<raw values>". Each part has a level: 0 none, 1 yellow, 2 orange, 3 red.
+DAMAGE_PREFIX = "PDK1;"
+OFF_TRACK_WHEELS = 3  # A car with this many wheels outside the track is in the way.
+HEAVY_ORANGE_PARTS = 3  # This many new orange parts (or worse) are a heavy hit.
+HIT_SPAN_SECONDS = 1.0  # A speed loss is the most speed lost in this time.
+# The collision event of the AC server comes 0 to 4 seconds after the impact: the speed drop and
+# the damage report of the driver come first. So the evidence is searched in this time before the
+# event. A damage report older than this is the state before the hit.
+LOOKBACK_SECONDS = 6.0
+SPEED_KEEP_SECONDS = 15.0
+REPORT_KEEP = 20
 CAUSE_TEXT = {
     "collision_car": "choque entre autos",
     "collision_env": "choque contra la pista",
     "cut": "penalización por corte",
     "false_start": "largada en falso",
+    "flip": "auto volcado",
 }
 
 
@@ -2424,6 +2682,97 @@ def penalty_trigger(line: str) -> dict | None:
     return None
 
 
+def event_trigger(event: dict) -> dict | None:
+    """A restart trigger from one event of the Real Penalty interface, or None."""
+    kind, penalty, driver = event.get("type"), event.get("penalty"), event.get("driver")
+    cause = None
+    if kind == "dsq" and event.get("cause") == "jumpStart":
+        cause = "false_start"
+    elif kind in ("newPenalty", "newSecondsPenalty") and isinstance(penalty, dict):
+        cause = PENALTY_CAUSES.get(str(penalty.get("cause", "")).lower())
+    if cause is None or not isinstance(driver, dict) or not isinstance(driver.get("carId"), int):
+        return None
+    return {
+        "cause": cause,
+        "car_id": driver["carId"],
+        "name": driver.get("name", ""),
+        "guid": driver.get("guid", ""),
+    }
+
+
+def parse_damage(message: str) -> dict | None:
+    """The damage report of paddock.lua in a chat message, or None for any other message."""
+    if not message.startswith(DAMAGE_PREFIX):
+        return None
+    parts = message[len(DAMAGE_PREFIX) :].split(";")
+    try:
+        levels = [int(char) for char in "".join(parts[:4])]
+        out = int(parts[4])
+    except (ValueError, IndexError):
+        return None
+    if len(levels) != 10 or any(not 0 <= level <= 3 for level in levels):
+        return None
+    return {
+        "levels": levels,
+        "out": out,
+        "raw": parts[5] if len(parts) > 5 else "",
+        "flipped": len(parts) > 6 and parts[6] == "1",  # On its side or upside down.
+    }
+
+
+def new_damage(before: list[int], after: list[int]) -> list[int]:
+    """The parts that got worse: their new level. The others are 0. A car can have old damage."""
+    return [now if now > was else 0 for was, now in zip(before, after, strict=True)]
+
+
+def heavy_damage(levels: list[int]) -> bool:
+    """New damage of a heavy hit. levels: 4 body sides, 4 wheels, the engine, the gearbox.
+    A body side alone is never enough, not even a red one. It counts only with other parts."""
+    wheels, engine_and_gearbox = levels[4:8], levels[8:10]
+    return (
+        any(wheels)  # A wheel with any damage: the suspension can be bent.
+        or any(level == 3 for level in engine_and_gearbox)  # A red critical part.
+        or sum(level >= 2 for level in levels) >= HEAVY_ORANGE_PARTS  # Orange or worse.
+    )
+
+
+def biggest_speed_loss(samples: list[tuple[float, float]]) -> float | None:
+    """The most speed that a car lost within HIT_SPAN_SECONDS, from (time, km/h) samples.
+    None when there are no two samples that close."""
+    best = None
+    for index, (at, speed) in enumerate(samples):
+        later = [v for t, v in samples[index + 1 :] if t - at <= HIT_SPAN_SECONDS]
+        if later:
+            best = max(best or 0.0, speed - min(later))
+    return best
+
+
+def judge_car(
+    impact_at: float, reports: list, speeds: list, min_speed_loss: float
+) -> tuple[str | None, bool]:
+    """Why the hit was heavy for one car, or None. And whether there was any data at all.
+    reports: (time, damage report) of the car. speeds: (time, km/h) from the positions."""
+    known = False
+    older = [report for at, report in reports if at <= impact_at - LOOKBACK_SECONDS]
+    newer = [report for at, report in reports if at > impact_at - LOOKBACK_SECONDS]
+    if newer:
+        known = True
+        if newer[-1]["flipped"]:  # On its side or upside down: a heavy crash, always.
+            return "flipped", True
+        before = older[-1]["levels"] if older else [0] * 10
+        if heavy_damage(new_damage(before, newer[-1]["levels"])):
+            return "damage", True
+        if newer[-1]["out"] >= OFF_TRACK_WHEELS:
+            return "off_track", True
+    window = [(at, v) for at, v in speeds if impact_at - LOOKBACK_SECONDS <= at <= impact_at + 1]
+    loss = biggest_speed_loss(window)
+    if loss is not None:
+        known = True
+        if loss >= min_speed_loss:
+            return "speed_loss", True
+    return None, known
+
+
 class AutoRestarter:
     """Watches the first lap of each race start. A trigger starts the countdown and the
     restart. store, send, and upload come from the event listener and the main loop."""
@@ -2435,21 +2784,80 @@ class AutoRestarter:
         self.send = send  # send(packet) -> bool
         self.upload = upload  # upload() -> bool
         self.sleep = sleep or (lambda seconds: STOP.wait(seconds))
+        self.red_flag = None  # Shows the Real Penalty red flag, with its interface on.
+        self.clock = time.time  # The tests change it.
         self.lock = threading.Lock()
         self.race_start: float | None = None
         self.first_lap_done = False
         self.busy = False  # A countdown runs, or this start already restarted.
         self.session = 0  # Goes up at each new session. An old countdown then stops.
         self.thread: threading.Thread | None = None
+        # The car positions of this session. The cars wait before the start line, with a spline
+        # position near 1. A car has crossed the line when its position falls to near 0.
+        self.last_spline: dict[int, float] = {}
+        self.crossed: set[int] = set()
+        self.positions_seen = False
+        self.lap_far_enough = False  # A car did restart_window_percent of lap 1: no more restarts.
+        # The evidence for a hit, for each car: its speed (from the positions) and its damage
+        # reports (from the script of the driver). Both with the time of arrival.
+        self.speeds: dict[int, list[tuple[float, float]]] = {}
+        self.reports: dict[int, list[tuple[float, dict]]] = {}
+        self.pending: dict | None = None  # The collision that waits for its evidence.
 
-    def window_open(self, now: float) -> bool:
+    def window_open(self, now: float, before_lights: bool = False) -> bool:
         start = self.race_start
-        return (
-            start is not None
-            and not self.first_lap_done
-            and not self.busy
-            and start <= now <= start + self.settings.restart_window_seconds
+        if start is None or self.first_lap_done or self.busy or self.lap_far_enough:
+            return False
+        if now < start and not before_lights:
+            return False
+        # With positions, the lap decides. Without them, the time does.
+        return self.positions_seen or now <= start + self.settings.restart_window_seconds
+
+    def on_chat(self, car_id: int, message: str, now: float) -> None:
+        """A damage report of the script of a driver. Any other chat message is ignored."""
+        report = parse_damage(message)
+        if report is None:
+            return
+        log.info(
+            "Damage report of car %s: %s, %s wheels outside, raw %s",
+            car_id,
+            "".join(str(level) for level in report["levels"]),
+            report["out"],
+            report["raw"],
         )
+        with self.lock:
+            reports = self.reports.setdefault(car_id, [])
+            reports.append((now, report))
+            del reports[:-REPORT_KEEP]
+        if report["flipped"]:
+            # A car on its side or upside down is a heavy crash, also with no collision event: a
+            # roll after a bump or a cliff. A collision that is judged already counts it.
+            driver = self.drivers.get(car_id) or {}
+            flip = {"cause": "flip", "car_id": car_id}
+            self.trigger(
+                {**flip, "guid": driver.get("guid", ""), "name": driver.get("name", "")}, now
+            )
+
+    def on_position(
+        self, car_id: int, spline: float, now: float, speed_kmh: float | None = None
+    ) -> None:
+        with self.lock:
+            if speed_kmh is not None:
+                samples = self.speeds.setdefault(car_id, [])
+                samples.append((now, speed_kmh))
+                while samples and samples[0][0] < now - SPEED_KEEP_SECONDS:
+                    samples.pop(0)
+            last = self.last_spline.get(car_id)
+            self.last_spline[car_id] = spline
+            if self.race_start is None:
+                return
+            self.positions_seen = True
+            if car_id not in self.crossed:
+                if last is not None and last > LAP_START_SIDE > spline:
+                    self.crossed.add(car_id)
+                return
+            if now >= self.race_start and spline >= self.settings.restart_window_percent / 100:
+                self.lap_far_enough = True
 
     def on_event(self, event: dict, now: float) -> None:
         kind, data = event["kind"], event.get("data", {})
@@ -2458,6 +2866,11 @@ class AutoRestarter:
                 self.session += 1
                 self.busy = False
                 self.first_lap_done = False
+                self.last_spline.clear()
+                self.crossed.clear()
+                self.positions_seen = False
+                self.lap_far_enough = False
+                self.pending = None
                 self.race_start = None
                 if data.get("type") == RACE:
                     if data.get("elapsed_ms") is not None:
@@ -2467,6 +2880,7 @@ class AutoRestarter:
             return
         if kind == "session_ended":
             with self.lock:
+                self.session += 1  # A countdown of the session that ended stops here.
                 self.race_start = None
             return
         if kind == "lap_completed":
@@ -2474,26 +2888,35 @@ class AutoRestarter:
                 if self.race_start is not None and now >= self.race_start:
                     self.first_lap_done = True  # The first car completed lap 1.
             return
+        if kind in ("connected", "disconnected"):
+            with self.lock:  # A new driver in this car has no history.
+                self.reports.pop(data.get("car_id"), None)
+                self.speeds.pop(data.get("car_id"), None)
+            return
         if kind in ("collision_car", "collision_env"):
-            if data.get("speed_kmh", 0) >= self.settings.restart_min_impact_kmh:
-                trigger = {
-                    "cause": kind,
-                    "car_id": data.get("car_id"),
-                    "guid": data.get("guid", ""),
-                    "name": data.get("name", ""),
-                    "speed_kmh": data.get("speed_kmh"),
+            trigger = {
+                "cause": kind,
+                "car_id": data.get("car_id"),
+                "guid": data.get("guid", ""),
+                "name": data.get("name", ""),
+                "speed_kmh": data.get("speed_kmh"),
+            }
+            if kind == "collision_car" and data.get("other"):
+                other = data["other"]
+                trigger["other"] = {
+                    "car_id": other.get("car_id"),
+                    "guid": other.get("guid", ""),
+                    "name": other.get("name", ""),
                 }
-                if kind == "collision_car" and data.get("other"):
-                    other = data["other"]
-                    trigger["other"] = {
-                        "car_id": other.get("car_id"),
-                        "guid": other.get("guid", ""),
-                        "name": other.get("name", ""),
-                    }
-                self.trigger(trigger, now)
+            self.trigger(trigger, now, assess=True)
 
     def on_penalty_line(self, line: str, now: float) -> bool:
-        trigger = penalty_trigger(line)
+        return self._on_penalty(penalty_trigger(line), now)
+
+    def on_real_penalty_event(self, event: dict, now: float) -> bool:
+        return self._on_penalty(event_trigger(event), now)
+
+    def _on_penalty(self, trigger: dict | None, now: float) -> bool:
         if trigger is None:
             return False
         driver = self.drivers.get(trigger["car_id"])
@@ -2501,58 +2924,163 @@ class AutoRestarter:
             trigger.update(guid=driver.get("guid", ""), name=driver.get("name", ""))
         return self.trigger(trigger, now)
 
-    def trigger(self, trigger: dict, now: float) -> bool:
-        """Start the countdown, when automatic restarts are on and the first lap runs."""
+    @staticmethod
+    def _join(target: dict, source: dict, now: float) -> None:
+        """Add the cars of a collision to an incident. The first hit of a car is its time."""
+        other = source.get("other") or {}
+        for car_id in (source.get("car_id"), other.get("car_id")):
+            if car_id is not None:
+                target["cars"].setdefault(car_id, {"at": now})
+        target["reported_kmh"] = max(target.get("reported_kmh", 0), source.get("speed_kmh") or 0)
+
+    def trigger(self, trigger: dict, now: float, assess: bool = False) -> bool:
+        """Start the wait and the countdown, when automatic restarts are on and the first lap
+        runs. assess: a collision. After the wait, the hit is judged, and a light hit stops here."""
         with self.lock:
-            if not AUTO_RESTART.is_set() or not self.window_open(now):
+            if not AUTO_RESTART.is_set():
+                return False
+            if assess and self.pending is not None:
+                self._join(self.pending, trigger, now)  # One incident: the same wait.
+                return True
+            before_lights = trigger["cause"] == "false_start"
+            if not self.window_open(now, before_lights):
                 return False
             self.busy = True
             session = self.session
-            seconds = round(now - self.race_start, 1)
-        trigger = {
-            **trigger,
-            "seconds_after_start": seconds,
-            "countdown_seconds": self.settings.restart_countdown_seconds,
-        }
-        self.store("auto_restart", trigger, now)  # On disk first: the restart is never lost.
-        log.warning(
-            "Automatic restart in %s s: %s", trigger["countdown_seconds"], cause_text(trigger)
-        )
+            wait = (
+                self.settings.restart_crash_delay_seconds if trigger["cause"] in WAIT_CAUSES else 0
+            )
+            trigger = {
+                **trigger,
+                "at": now,
+                "seconds_after_start": max(0.0, round(now - self.race_start, 1)),
+                "wait_seconds": wait,
+                "countdown_seconds": self.settings.restart_countdown_seconds,
+                "assess": assess,
+            }
+            if assess:
+                trigger["cars"] = {}
+                self._join(trigger, trigger, now)
+                self.pending = trigger
         self.thread = threading.Thread(
             target=self.countdown, args=(trigger, session), daemon=True, name="restart"
         )
         self.thread.start()
         return True
 
-    def cancelled(self, session: int) -> bool:
-        return not AUTO_RESTART.is_set() or STOP.is_set() or self.session != session
+    @staticmethod
+    def _public(trigger: dict) -> dict:
+        """The trigger as an event for the app: without the working fields."""
+        data = {k: v for k, v in trigger.items() if k not in ("assess", "cars", "at")}
+        if "cars" in trigger:
+            data["cars"] = sorted(trigger["cars"])
+        return data
+
+    def assess(self, trigger: dict) -> dict | None:
+        """Judge the hit, for each car in it. The reasons, or None for a light hit."""
+        with self.lock:
+            cars = {car_id: dict(info) for car_id, info in trigger["cars"].items()}
+            reports = {car_id: list(self.reports.get(car_id, ())) for car_id in cars}
+            speeds = {car_id: list(self.speeds.get(car_id, ())) for car_id in cars}
+            reported = trigger.get("reported_kmh", 0)
+        reasons: dict[str, str] = {}
+        known = False
+        for car_id, info in cars.items():
+            reason, has_data = judge_car(
+                info["at"],
+                reports[car_id],
+                speeds[car_id],
+                self.settings.restart_min_speed_loss_kmh,
+            )
+            known = known or has_data
+            if reason:
+                reasons[str(car_id)] = reason
+        if reasons:
+            return {"reason": next(iter(reasons.values())), "cars": reasons}
+        if not known and reported >= self.settings.restart_min_impact_kmh:
+            return {"reason": "impact_speed", "cars": {}}  # No script and no positions.
+        return None
+
+    def _dismiss(self, trigger: dict, session: int) -> None:
+        with self.lock:
+            if self.session == session:
+                self.busy = False  # A light hit: the window stays open for the next incident.
+        log.info("The hit was light, no red flag: %s", cause_text(trigger))
+        self.store("auto_restart_dismissed", self._public(trigger), self.clock())
+
+    def cancelled(self, session: int, deadline: float) -> bool:
+        """Off, stopped, another session, or later than planned (for example the PC slept)."""
+        return (
+            not AUTO_RESTART.is_set()
+            or STOP.is_set()
+            or self.session != session
+            or self.clock() > deadline
+        )
 
     def countdown(self, trigger: dict, session: int) -> None:
+        # The restart comes at the end of the wait and the countdown, and never much later.
+        deadline = (
+            self.clock()
+            + trigger["wait_seconds"]
+            + trigger["countdown_seconds"]
+            + RESTART_UPLOAD_WAIT
+            + RESTART_LATE_SECONDS
+        )
+        for _ in range(trigger["wait_seconds"]):  # After a crash: no red flag yet.
+            if self.cancelled(session, deadline):
+                return self._cancel(trigger, session, flagged=False)
+            self.sleep(1)
+        if self.cancelled(session, deadline):
+            return self._cancel(trigger, session, flagged=False)
+        if trigger["assess"]:
+            verdict = self.assess(trigger)
+            with self.lock:
+                if self.pending is trigger:
+                    self.pending = None
+            if verdict is None:
+                return self._dismiss(trigger, session)
+            trigger["assessment"] = verdict
+        # On disk first: the restart is never lost. The event has the time of the incident.
+        self.store("auto_restart", self._public(trigger), trigger["at"])
+        log.warning(
+            "Automatic restart: red flag now, restart %s s later: %s (%s)",
+            trigger["countdown_seconds"],
+            cause_text(trigger),
+            trigger.get("assessment", {}).get("reason", trigger["cause"]),
+        )
         uploader = threading.Thread(target=self._upload, daemon=True, name="restart-upload")
         uploader.start()
+        if self.red_flag is not None:  # In its own thread: the countdown does not wait for it.
+            threading.Thread(target=self.red_flag, daemon=True, name="red-flag").start()
         text = cause_text(trigger)
         for left in range(trigger["countdown_seconds"], 0, -1):
-            if self.cancelled(session):
+            if self.cancelled(session, deadline):
                 return self._cancel(trigger, session)
             if left in CHAT_AT or left == trigger["countdown_seconds"]:
                 self.send(chat_packet(f"{RED_FLAG}: reinicio en {left} s. {text}"))
             self.sleep(1)
-        if self.cancelled(session):
+        if self.cancelled(session, deadline):
             return self._cancel(trigger, session)
         uploader.join(RESTART_UPLOAD_WAIT)  # The app gets the cause first, when it answers.
+        if self.cancelled(session, deadline):  # The upload wait counts too.
+            return self._cancel(trigger, session)
         sent = self.send(struct.pack("<B", RESTART_SESSION))
-        self.store("auto_restart_sent" if sent else "auto_restart_failed", trigger, time.time())
+        kind = "auto_restart_sent" if sent else "auto_restart_failed"
+        self.store(kind, self._public(trigger), time.time())
         if sent:
             log.warning("Sent the restart to the AC server")
         else:
             log.error("The automatic restart failed: no server_udp_port, or no UDP link")
 
-    def _cancel(self, trigger: dict, session: int) -> None:
+    def _cancel(self, trigger: dict, session: int, flagged: bool = True) -> None:
         if self.session == session:  # A new session already ends the red flag by itself.
-            self.send(chat_packet(f"{RED_FLAG}: reinicio cancelado"))
+            if flagged:  # Before the red flag, the drivers saw nothing to cancel.
+                self.send(chat_packet(f"{RED_FLAG}: reinicio cancelado"))
             with self.lock:
                 self.busy = False  # The window can still give a restart for this start.
-        self.store("auto_restart_cancelled", trigger, time.time())
+                if self.pending is trigger:
+                    self.pending = None
+        self.store("auto_restart_cancelled", self._public(trigger), time.time())
         log.warning("Automatic restart cancelled")
 
     def _upload(self) -> None:
@@ -2563,44 +3091,72 @@ class AutoRestarter:
             log.exception("Upload of the restart failed")
 
 
+def log_line_age(line: str, now: float) -> float | None:
+    """Seconds from the time stamp of a Real Penalty log line to now, or None without a stamp.
+    Real Penalty writes the local time of the server, and the collector runs on the same PC."""
+    try:
+        stamp = datetime.fromisoformat(line.partition(": ")[0])
+    except ValueError:
+        return None
+    return (datetime.fromtimestamp(now) - stamp).total_seconds()
+
+
 class PenaltyLogWatcher(threading.Thread):
     """Reads the new lines of the newest Real Penalty race log, every second, for the cut
-    penalties and the false starts of the first lap."""
+    penalties and the false starts of the first lap.
+
+    An old line must never restart a race. So each log is read one time, from its first line,
+    and never again. Real Penalty can write the end of the old log after it made the new one,
+    and then the old log is the newest again. And a line counts only when its time stamp is
+    close to now."""
 
     def __init__(self, folder: Path, restarter: AutoRestarter):
         super().__init__(daemon=True, name="rp-log")
         self.folder = folder
         self.restarter = restarter
-        self.path: Path | None = None
-        self.offset = 0
-        self.rest = b""
+        self.offsets: dict[Path, int] = {}  # The part of each log that was read already.
+        self.rests: dict[Path, bytes] = {}
+
+    def logs(self) -> list[Path]:
+        try:
+            return [p for p in self.folder.glob("race*.log") if p.is_file()]
+        except OSError:
+            return []
 
     def newest(self) -> Path | None:
         try:
-            logs = [p for p in self.folder.glob("race*.log") if p.is_file()]
+            return max(self.logs(), key=lambda p: p.stat().st_mtime, default=None)
         except OSError:
             return None
-        return max(logs, key=lambda p: p.stat().st_mtime, default=None)
 
     def poll(self, now: float, first: bool = False) -> None:
+        if first:  # At the first look, every log is old: only new lines count.
+            for old in self.logs():
+                try:
+                    self.offsets.setdefault(old, old.stat().st_size)
+                except OSError:
+                    continue
         path = self.newest()
         if path is None:
             return
-        if path != self.path:
-            self.path, self.rest = path, b""
-            # At the first look, the log is old: only its new lines count.
-            self.offset = path.stat().st_size if first else 0
+        offset = self.offsets.setdefault(path, 0)  # A log that is new: from its first line.
         try:
             with path.open("rb") as handle:
-                handle.seek(self.offset)
+                handle.seek(offset)
                 chunk = handle.read()
         except OSError:
             return
-        self.offset += len(chunk)
-        lines = (self.rest + chunk).split(b"\n")
-        self.rest = lines.pop()  # A line without its end comes again at the next poll.
-        for line in lines:
-            self.restarter.on_penalty_line(line.decode("utf-8", errors="replace"), now)
+        self.offsets[path] = offset + len(chunk)
+        lines = (self.rests.get(path, b"") + chunk).split(b"\n")
+        self.rests[path] = lines.pop()  # A line without its end comes again at the next poll.
+        for raw in lines:
+            text = raw.decode("utf-8", errors="replace")
+            age = log_line_age(text, now)
+            if age is None or abs(age) > LOG_MAX_AGE_SECONDS:
+                if penalty_trigger(text) is not None:
+                    log.warning("Ignored an old line of the Real Penalty log (%s s old)", age)
+                continue
+            self.restarter.on_penalty_line(text, now)
 
     def run(self) -> None:
         self.poll(time.time(), first=True)
@@ -2635,6 +3191,17 @@ def run(settings: Settings) -> None:
             upload=lambda: upload_pending(app, state),
             drivers=listener.drivers,
         )
+        link = None
+        if settings.realpenalty_exe:
+            link = RealPenaltyLink.from_exe(
+                settings.realpenalty_exe,
+                listener.drivers,
+                listener.restarter.on_real_penalty_event,
+            )
+        if link is not None:
+            listener.real_penalty = link
+            listener.restarter.red_flag = lambda: link.command("redflag", attempts=2, wait=2.0)
+            link.start()
         listener.start()
         if settings.penalty_dir:
             PenaltyLogWatcher(settings.penalty_dir, listener.restarter).start()
