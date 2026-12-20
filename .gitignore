@@ -18,3 +18,6 @@ collector/driver-spool/
 
 # Local notes, for example test accounts
 *.local.md
+
+# Licensed or private documents: never commit
+docs/private/

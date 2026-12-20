@@ -19,6 +19,7 @@ const driver = (id: number, name: string, finish: number) => ({
   entry_id: id, driver_id: id, name, number: id, grid: 3 - finish, finish, status: 'finished', points: 25 - finish, best_ms: 100500, best_lap: 1,
   theoretical_ms: 100000, best_sectors_ms: [30000, 40000, 30500], spread, battle: { attacking: 1, defending: 1, clean_air: 2 },
   laps: [lap(1, finish), lap(2, finish, { pit: 'in' }), lap(3, finish, { pit: 'out' }), lap(4, finish, { contact: true, fuel_left: 30, fuel_used: 2.5 })],
+  race_laps: [1, 2, 3, 4].map((n) => ({ lap: n, own_lap: n, position: finish, gap_to_leader_ms: finish === 1 ? 0 : 1500 })), laps_down: 0,
   stints: [{ start_lap: 1, end_lap: 2, tyre: 'H', laps: 2, median_ms: 100000, trend_ms: 50, pit_loss_ms: 21000 }, { start_lap: 3, end_lap: 4, tyre: 'M', laps: 2, median_ms: 100000, trend_ms: null, pit_loss_ms: null }],
   overtakes: 2 - finish, overtaken: finish - 1, attacks: 1, attacks_won: 1, defenses: 1, defenses_won: 0, battle_seconds: 120,
 })
@@ -68,6 +69,13 @@ describe('RoundAnalysis', () => {
     renderPage(<RoundAnalysis roundId={5} />, { path: '/', url: '/' })
     expect(await screen.findByRole('heading', { name: 'Posición por vuelta' })).toBeInTheDocument()
     expect(screen.getByRole('heading', { name: 'Tiempos de vuelta' })).toBeInTheDocument()
+  })
+
+  it('names a lapped driver with the laps behind', async () => {
+    const lapped = { ...driver(2, 'Bruno', 2), laps_down: 1 }
+    mockApi({ 'GET /api/rounds/5/analysis': () => json(200, { ...round, drivers: [driver(1, 'Ana', 1), lapped] }) })
+    renderPage(<RoundAnalysis roundId={5} />, { path: '/', url: '/' })
+    expect((await screen.findAllByText('Bruno (+1 vuelta)')).length).toBeGreaterThan(0)
   })
 
   it('reads another session and hides the race graphs', async () => {

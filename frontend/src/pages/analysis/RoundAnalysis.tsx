@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react'
+import type { TFunction } from 'i18next'
 import { useTranslation } from 'react-i18next'
 import { api } from '../../api/client'
 import type { components } from '../../api/schema'
@@ -64,10 +65,28 @@ export function RoundAnalysis({ roundId }: { roundId: number }) {
 }
 
 /** The laps of a driver as a line. A lap with an issue has a hollow point. */
-function lapSeries(drivers: Driver[], value: (lap: Driver['laps'][number]) => number | null): LineSeries[] {
+/** The name with "+1 lap" for a lapped driver: on its own laps, its line ends before the last one. */
+function lappedName(t: TFunction, d: Driver, down: number | null | undefined = d.laps_down): string {
+  return down ? t('analysis.lappedName', { name: d.name, count: down }) : d.name
+}
+
+/** A graph on the laps of the leader, so a lapped driver stays on it to the end. */
+function raceSeries(t: TFunction, drivers: Driver[], value: (at: Driver['race_laps'][number]) => number): LineSeries[] {
   return drivers.map((d) => ({
     key: d.driver_id,
-    label: d.name,
+    label: lappedName(t, d),
+    color: driverColor(d.driver_id),
+    points: d.race_laps.map((at) => {
+      const lap = d.laps[at.own_lap - 1]
+      return { x: at.lap, y: value(at), hollow: lap ? !lap.valid : false, mark: lap?.contact }
+    }),
+  }))
+}
+
+function lapSeries(t: TFunction, drivers: Driver[], value: (lap: Driver['laps'][number]) => number | null): LineSeries[] {
+  return drivers.map((d) => ({
+    key: d.driver_id,
+    label: lappedName(t, d),
     color: driverColor(d.driver_id),
     points: d.laps.map((lap) => ({ x: lap.number, y: value(lap), hollow: !lap.valid, mark: lap.contact })),
   }))
@@ -122,9 +141,9 @@ function PositionChart({ drivers, missing }: { drivers: Driver[]; missing: strin
       title={t('analysis.position.title')}
       help={t('analysis.position.help')}
       missing={missing}
-      csv={() => [['driver', 'lap', 'position'], ...drivers.flatMap((d) => d.laps.map((l) => [d.name, l.number, l.position]))]}
+      csv={() => [['driver', 'race_lap', 'position'], ...drivers.flatMap((d) => d.race_laps.map((l) => [d.name, l.lap, l.position]))]}
     >
-      <LineChart series={lapSeries(drivers, (lap) => lap.position ?? null)} xLabel={t('analysis.lap')} yLabel={t('analysis.position.title')} invert integerY formatY={(v) => `P${v}`} />
+      <LineChart series={raceSeries(t, drivers, (at) => at.position)} xLabel={t('analysis.raceLap')} yLabel={t('analysis.position.title')} invert integerY formatY={(v) => `P${v}`} />
     </ChartCard>
   )
 }
@@ -136,9 +155,9 @@ function GapChart({ drivers, missing }: { drivers: Driver[]; missing: string | n
       title={t('analysis.gap.title')}
       help={t('analysis.gap.help')}
       missing={missing}
-      csv={() => [['driver', 'lap', 'gap_ms'], ...drivers.flatMap((d) => d.laps.map((l) => [d.name, l.number, l.gap_to_leader_ms]))]}
+      csv={() => [['driver', 'race_lap', 'gap_ms'], ...drivers.flatMap((d) => d.race_laps.map((l) => [d.name, l.lap, l.gap_to_leader_ms]))]}
     >
-      <LineChart series={lapSeries(drivers, (lap) => (lap.gap_to_leader_ms === null || lap.gap_to_leader_ms === undefined ? null : lap.gap_to_leader_ms / 1000))} xLabel={t('analysis.lap')} yLabel={t('analysis.gap.title')} invert formatY={(v) => `+${v.toFixed(1)} s`} />
+      <LineChart series={raceSeries(t, drivers, (at) => at.gap_to_leader_ms / 1000)} xLabel={t('analysis.raceLap')} yLabel={t('analysis.gap.title')} invert formatY={(v) => `+${v.toFixed(1)} s`} />
     </ChartCard>
   )
 }
@@ -164,7 +183,7 @@ function DuelChart({ drivers, missing }: { drivers: Driver[]; missing: string | 
             <DriverSelect label="B" drivers={drivers} value={b.driver_id} onChange={setSecond} />
           </div>
           <LineChart
-            series={[{ key: 'gap', label: `${b.name} − ${a.name}`, color: driverColor(b.driver_id), points: laps.map((lap) => ({ x: lap, y: ((total(b, lap) as number) - (total(a, lap) as number)) / 1000 })) }]}
+            series={[{ key: 'gap', label: `${lappedName(t, b)} − ${lappedName(t, a)}`, color: driverColor(b.driver_id), points: laps.map((lap) => ({ x: lap, y: ((total(b, lap) as number) - (total(a, lap) as number)) / 1000 })) }]}
             xLabel={t('analysis.lap')}
             yLabel={t('analysis.duel.title')}
             zero
@@ -227,11 +246,11 @@ function FirstLapChart({ drivers, missing }: { drivers: Driver[]; missing: strin
 /** The classification at the end of a lap. Press the button to play the race lap by lap. */
 function LeaderboardChart({ drivers, missing }: { drivers: Driver[]; missing: string | null }) {
   const { t } = useTranslation()
-  const last = Math.max(1, ...drivers.flatMap((d) => d.laps.map((l) => l.number)))
+  const last = Math.max(1, ...drivers.flatMap((d) => d.race_laps.map((l) => l.lap)))
   const [lap, setLap] = useState(1)
   const rows = drivers
-    .map((d) => ({ d, at: d.laps.find((l) => l.number === Math.min(lap, last)) }))
-    .filter((row) => row.at?.position)
+    .map((d) => ({ d, at: d.race_laps.find((l) => l.lap === Math.min(lap, last)) }))
+    .filter((row) => row.at)
     .sort((a, b) => (a.at!.position as number) - (b.at!.position as number))
   return (
     <ChartCard title={t('analysis.leaderboard.title')} help={t('analysis.leaderboard.help')} missing={missing}>
@@ -240,7 +259,7 @@ function LeaderboardChart({ drivers, missing }: { drivers: Driver[]; missing: st
         <input type="range" min={1} max={last} value={Math.min(lap, last)} onChange={(event) => setLap(Number(event.target.value))} />
       </label>
       <BarChart
-        rows={rows.map(({ d, at }) => ({ key: d.driver_id, label: `P${at!.position} ${d.name}`, value: (at!.gap_to_leader_ms ?? 0) / 1000, color: driverColor(d.driver_id) }))}
+        rows={rows.map(({ d, at }) => ({ key: d.driver_id, label: `P${at!.position} ${lappedName(t, d, at!.lap - at!.own_lap)}`, value: at!.gap_to_leader_ms / 1000, color: driverColor(d.driver_id) }))}
         label={t('analysis.leaderboard.title')}
         format={(v) => `+${v.toFixed(1)} s`}
       />
@@ -264,7 +283,7 @@ function LapTimesChart({ drivers }: { drivers: Driver[] }) {
       help={t('analysis.lapTimes.help', { limit: limit ? formatLapTime(limit * 1000) : '—' })}
       csv={() => [['driver', 'lap', 'ms', 'valid', 'clean', 'pit', 'contact'], ...drivers.flatMap((d) => d.laps.map((l) => [d.name, l.number, l.ms, l.valid, l.clean, l.pit, l.contact]))]}
     >
-      <LineChart series={lapSeries(drivers, (lap) => lap.ms / 1000)} xLabel={t('analysis.lap')} yLabel={t('analysis.lapTimes.title')} invert yLimit={limit} formatY={(v) => formatLapTime(v * 1000)} height={340} />
+      <LineChart series={lapSeries(t, drivers, (lap) => lap.ms / 1000)} xLabel={t('analysis.lap')} yLabel={t('analysis.lapTimes.title')} invert yLimit={limit} formatY={(v) => formatLapTime(v * 1000)} height={340} />
     </ChartCard>
   )
 }
@@ -283,7 +302,7 @@ function PaceHeatMap({ drivers }: { drivers: Driver[] }) {
         high={8}
         rows={drivers.map((d) => ({
           key: d.driver_id,
-          label: d.name,
+          label: lappedName(t, d),
           cells: columns.map((_, index) => {
             const lap = d.laps.find((l) => l.number === index + 1)
             if (!lap) return { value: null }
@@ -379,7 +398,7 @@ function rolling(laps: Driver['laps'], size: number) {
 function TrendChart({ drivers }: { drivers: Driver[] }) {
   const { t } = useTranslation()
   const [size, setSize] = useState(3)
-  const series = useMemo(() => drivers.map((d) => ({ key: d.driver_id, label: d.name, color: driverColor(d.driver_id), points: rolling(d.laps, size) })), [drivers, size])
+  const series = useMemo(() => drivers.map((d) => ({ key: d.driver_id, label: lappedName(t, d), color: driverColor(d.driver_id), points: rolling(d.laps, size) })), [drivers, size, t])
   return (
     <ChartCard title={t('analysis.trend.title')} help={t('analysis.trend.help', { count: size })} missing={series.every((s) => s.points.every((p) => p.y === null)) ? t('analysis.fewLaps', { count: size }) : null}>
       <div className="chart-controls">
@@ -490,7 +509,7 @@ function EventTimeline({ data, drivers, wide }: { data: Analysis; drivers: Drive
         high={1}
         rows={drivers.map((d) => ({
           key: d.driver_id,
-          label: d.name,
+          label: lappedName(t, d),
           cells: columns.map((_, index) => {
             const lap = d.laps.find((l) => l.number === index + 1)
             if (!lap) return { value: null }
@@ -614,7 +633,7 @@ function PitCycleChart({ drivers, missing, hasPits }: { drivers: Driver[]; missi
 
 function FuelChart({ drivers }: { drivers: Driver[] }) {
   const { t } = useTranslation()
-  const series = lapSeries(drivers, (lap) => lap.fuel_left ?? null).filter((s) => s.points.some((p) => p.y !== null))
+  const series = lapSeries(t, drivers, (lap) => lap.fuel_left ?? null).filter((s) => s.points.some((p) => p.y !== null))
   const used = drivers.flatMap((d) => {
     const values = d.laps.filter((l) => l.clean && l.fuel_used).map((l) => l.fuel_used as number)
     return values.length ? [{ key: d.driver_id, label: d.name, value: values.reduce((a, b) => a + b, 0) / values.length, color: driverColor(d.driver_id) }] : []
@@ -803,7 +822,7 @@ function ImprovementChart({ drivers }: { drivers: Driver[] }) {
     let best: number | null = null
     return {
       key: d.driver_id,
-      label: d.name,
+      label: lappedName(t, d),
       color: driverColor(d.driver_id),
       points: d.laps.map((lap) => {
         const improved = lap.valid && (best === null || lap.ms < best)

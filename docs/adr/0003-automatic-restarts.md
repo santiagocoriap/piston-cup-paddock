@@ -22,6 +22,13 @@ The collector restarts the race session by itself, with these limits:
 6. **On by default, with a switch.** The setting `auto_restart` is on. "Reinicio automático" in the tray menu turns it off and on, and stops a countdown. There is no limit on the number of restarts.
 7. **The app suggests, a steward decides.** The app uses the trigger for the reason and the responsible driver of the restart. The review status stays "pending".
 
+## Update, December 14, 2026
+
+- **The window** (item 2) ends when the first car has done 90% of lap 1 (`restart_window_percent`), from the car positions. Without positions, the old rule stays. A false start counts a moment before the lights.
+- **The red flag** (item 4) comes 5 seconds after a crash or a cut penalty (`restart_crash_delay_seconds`), and at once after a false start. The restart comes 10 seconds after the red flag. With the Real Penalty interface on, Real Penalty also shows its red flag.
+- **A heavy hit only** (item 1). The impact speed of the AC server event is not reliable (132 km/h for a car that moved at 5 km/h), so a collision is judged 5 seconds after it, for each car in it: the new damage that the Paddock script of each driver reports in a chat message (a wheel with any damage, a red engine or gearbox, or 3 or more orange parts; a body side never alone), the most speed lost in one second, a car outside the track, and a car on its side or upside down (always heavy, and also a trigger by itself, for a roll with no collision). The collision event comes 0 to 4 seconds after the impact, so the evidence is searched in the 6 seconds before the event. A light hit gets no red flag. Without a damage report and without speed data, the impact speed of the event still decides. The collector reads the chat messages of the script and never stores them.
+- **No old restart.** A Real Penalty log is read one time and never again, a log line older than 10 seconds is ignored, a countdown stops when the session ends or a new one starts, and a restart that is more than 15 seconds late is cancelled. Before this, an old log that was the newest again made the collector read its old jump start as new, and restart the next start.
+
 ## Consequences
 
 - A first-lap crash restarts the race in about 10 seconds, with no admin action.

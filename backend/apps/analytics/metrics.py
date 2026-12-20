@@ -7,7 +7,9 @@ the data cannot give is None: the app never invents a value.
 import math
 import random
 import statistics
+from bisect import bisect_left
 from dataclasses import dataclass
+from itertools import accumulate
 
 # A statistic of spread needs at least this many laps.
 MIN_LAPS_FOR_SPREAD = 3
@@ -113,6 +115,55 @@ def lap_order(times_by_driver: dict[object, list[int]]) -> dict[object, list[Lap
                 )
             )
     return orders
+
+
+@dataclass
+class RaceLap:
+    """One driver at the time the leader completes a lap of the race."""
+
+    lap: int  # The lap of the leader.
+    own_lap: int  # The lap the driver was on. Smaller than lap for a lapped driver.
+    position: int
+    gap_to_leader_ms: int  # At the line of own_lap, against the first car to complete that lap.
+
+
+def _totals(times_by_driver: dict[object, list[int]]) -> tuple[dict[object, list[int]], list[int]]:
+    """The time of each line crossing of each driver, and of the leader on each lap."""
+    totals = {key: list(accumulate(times)) for key, times in times_by_driver.items()}
+    longest = max((len(values) for values in totals.values()), default=0)
+    leader = [
+        min(values[lap] for values in totals.values() if len(values) > lap)
+        for lap in range(longest)
+    ]
+    return totals, leader
+
+
+def race_laps(times_by_driver: dict[object, list[int]]) -> dict[object, list[RaceLap]]:
+    """The order on each lap of the leader. Each driver counts with the next line crossing from
+    the time the leader completes the lap. So a lapped driver stays to the last lap of the race,
+    and a driver who stopped has no more crossings and drops out."""
+    totals, leader = _totals(times_by_driver)
+    found: dict[object, list[RaceLap]] = {key: [] for key in totals}
+    for index, leader_at in enumerate(leader):
+        row = []
+        for key, values in totals.items():
+            done = bisect_left(values, leader_at)  # The laps completed before the leader.
+            if done < len(values):
+                row.append((-done, values[done], str(key), key))
+        for position, (negative, total, _, key) in enumerate(sorted(row), start=1):
+            done = -negative
+            found[key].append(RaceLap(index + 1, done + 1, position, total - leader[done]))
+    return found
+
+
+def laps_down(times_by_driver: dict[object, list[int]]) -> dict[object, int | None]:
+    """The laps behind the winner of each driver who took the flag. None for a driver who
+    stopped before the winner finished."""
+    totals, leader = _totals(times_by_driver)
+    return {
+        key: len(leader) - len(values) if values and values[-1] >= leader[-1] else None
+        for key, values in totals.items()
+    }
 
 
 def battle_share(order: list[LapOrder]) -> dict[str, int]:

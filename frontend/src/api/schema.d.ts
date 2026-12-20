@@ -7897,6 +7897,17 @@ export interface components {
             /** Z */
             z: number | null;
         };
+        /** RaceLapOut */
+        RaceLapOut: {
+            /** Lap */
+            lap: number;
+            /** Own Lap */
+            own_lap: number;
+            /** Position */
+            position: number;
+            /** Gap To Leader Ms */
+            gap_to_leader_ms: number;
+        };
         /** RoundAnalysisOut */
         RoundAnalysisOut: {
             /** Session */
@@ -7951,6 +7962,10 @@ export interface components {
             laps: components["schemas"]["LapPointOut"][];
             /** Stints */
             stints: components["schemas"]["DriverStintOut"][];
+            /** Race Laps */
+            race_laps: components["schemas"]["RaceLapOut"][];
+            /** Laps Down */
+            laps_down: number | null;
             /** Overtakes */
             overtakes: number | null;
             /** Overtaken */

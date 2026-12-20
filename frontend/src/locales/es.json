@@ -1777,6 +1777,9 @@
   },
   "incidents": {
     "title": "Incidentes",
+    "notDismissed": "Sin los descartados",
+    "hidden_one": "Hay {{count}} incidente descartado oculto.",
+    "hidden_other": "Hay {{count}} incidentes descartados ocultos.",
     "policy": "Un incidente junta los choques que comparten un auto con menos de {{seconds}} segundos entre ellos. Un choque entre dos autos llega dos veces (una por auto) y cuenta una sola vez.",
     "filters": "Filtros",
     "driver": "Piloto",
@@ -2803,6 +2806,9 @@
     "lapNumber": "Vuelta {{number}}",
     "lapsCount_one": "{{count}} vuelta",
     "lapsCount_other": "{{count}} vueltas",
+    "raceLap": "Vuelta de carrera",
+    "lappedName_one": "{{name}} (+{{count}} vuelta)",
+    "lappedName_other": "{{name}} (+{{count}} vueltas)",
     "onlyRace": "Este gráfico es solo para la carrera.",
     "twoDrivers": "Hacen falta 2 pilotos con datos.",
     "noGrid": "Sin datos de clasificación: no hay posición de largada.",
@@ -2842,11 +2848,11 @@
     },
     "position": {
       "title": "Posición por vuelta",
-      "help": "Orden en la línea, calculado con la suma de los tiempos de vuelta. Punto grande: incidente. Punto hueco: vuelta inválida."
+      "help": "El orden cada vez que el líder completa una vuelta. Un piloto doblado sigue hasta el final. Punto grande: incidente. Punto hueco: vuelta inválida."
     },
     "gap": {
       "title": "Diferencia con el líder",
-      "help": "En cada vuelta, contra quien lideraba esa vuelta. Un piloto doblado cuenta solo en las vueltas que completó."
+      "help": "Cada vez que el líder completa una vuelta. De un piloto doblado se ve la diferencia en su siguiente paso por meta."
     },
     "duel": {
       "title": "Duelo entre 2 pilotos",

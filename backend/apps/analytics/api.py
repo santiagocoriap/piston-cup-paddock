@@ -56,6 +56,13 @@ class DriverStintOut(Schema):
     pit_loss_ms: int | None
 
 
+class RaceLapOut(Schema):
+    lap: int
+    own_lap: int
+    position: int
+    gap_to_leader_ms: int
+
+
 class RoundDriverOut(Schema):
     entry_id: int
     driver_id: int
@@ -73,6 +80,8 @@ class RoundDriverOut(Schema):
     battle: dict[str, int] | None
     laps: list[LapPointOut]
     stints: list[DriverStintOut]
+    race_laps: list[RaceLapOut]
+    laps_down: int | None
     overtakes: int | None
     overtaken: int | None
     attacks: int | None
