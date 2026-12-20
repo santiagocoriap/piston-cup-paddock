@@ -42,6 +42,20 @@ def test_lap_order_with_a_lead_change_and_a_lapped_driver():
     assert order["b"][0].ahead_ms is None
 
 
+def test_race_laps_keep_a_lapped_driver_and_drop_a_stopped_one():
+    times = {"a": [100, 100, 100], "b": [99, 102, 100], "c": [150, 150], "d": [110]}
+    laps = metrics.race_laps(times)
+    # c is one lap down and stays to the last lap, on its lap 2.
+    assert [(r.lap, r.own_lap) for r in laps["c"]] == [(1, 1), (2, 2), (3, 2)]
+    assert [r.position for r in laps["c"]] == [4, 3, 3]
+    assert laps["c"][-1].gap_to_leader_ms == 100
+    # The last lap has the order of the finish.
+    assert [laps[key][-1].position for key in "abc"] == [1, 2, 3]
+    # d stopped after lap 1.
+    assert [r.lap for r in laps["d"]] == [1]
+    assert metrics.laps_down(times) == {"a": 0, "b": 0, "c": 1, "d": None}
+
+
 def test_battle_share_counts_each_lap_one_time():
     laps = [
         metrics.LapOrder(1, 0, None, 500),
@@ -104,6 +118,9 @@ def test_race_analysis_of_the_real_night(api, night):
     assert leader["laps"][0]["gap_to_leader_ms"] == 0
     assert any(d["grid"] for d in drivers)
     assert all(d["battle"] is not None for d in drivers)
+    last_lap = max(len(d["laps"]) for d in drivers)
+    assert any(d["laps_down"] == 0 and d["race_laps"][-1]["lap"] == last_lap for d in drivers)
+    assert all(d["race_laps"][-1]["lap"] == last_lap for d in drivers if d["laps_down"])
 
 
 def test_qualifying_analysis_has_no_order(api, night):

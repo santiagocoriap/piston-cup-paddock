@@ -2290,6 +2290,13 @@ class EventListener(threading.Thread):
             {"kind": kind, "at": datetime.fromtimestamp(now, UTC).isoformat(), "data": data}
         )
 
+    def on_real_penalty_event(self, event: dict, now: float) -> None:
+        """Store each event of the Real Penalty interface for the app, then look for a restart."""
+        if event.get("type") != "startConfirm":  # The answer to a subscribe request.
+            self.store("rp_event", event, now)
+        if self.restarter is not None:
+            self.restarter.on_real_penalty_event(event, now)
+
     def send_to_server(self, packet: bytes) -> bool:
         """Send one packet to the UDP plugin port of the AC server."""
         port = self.settings.server_udp_port
@@ -2426,6 +2433,9 @@ RP_COMMANDS = {
     "vscoff": "vscEnding",
 }
 RP_SUBSCRIBE_SECONDS = 5.0  # Between two requests, until Real Penalty answers.
+# Between two requests after the answer. A Real Penalty that started again sends no events until
+# the next request. A second request to the same Real Penalty does not double the events.
+RP_RESUBSCRIBE_SECONDS = 15.0
 
 
 def admin_command(car_id: int, command: str) -> bytes:
@@ -2552,8 +2562,9 @@ class RealPenaltyLink(threading.Thread):
     def run(self) -> None:
         next_request = 0.0
         while not STOP.is_set():
-            if not self.confirmed and time.time() >= next_request:
-                next_request = time.time() + RP_SUBSCRIBE_SECONDS
+            if time.time() >= next_request:
+                wait = RP_RESUBSCRIBE_SECONDS if self.confirmed else RP_SUBSCRIBE_SECONDS
+                next_request = time.time() + wait
                 self.subscribe()
             try:
                 data, (source, _port) = self.sock.recvfrom(65535)
@@ -3196,7 +3207,7 @@ def run(settings: Settings) -> None:
             link = RealPenaltyLink.from_exe(
                 settings.realpenalty_exe,
                 listener.drivers,
-                listener.restarter.on_real_penalty_event,
+                listener.on_real_penalty_event,
             )
         if link is not None:
             listener.real_penalty = link

@@ -41,7 +41,16 @@ describe('IncidentsSection', () => {
     expect(screen.getByRole('region', { name: 'Eventos del incidente' })).toHaveTextContent('Driver 1 ↔ Driver 2')
     await userEvent.selectOptions(screen.getByLabelText('Revisión', { selector: 'form select' }), 'racing_incident')
     await userEvent.click(screen.getByRole('button', { name: 'Guardar revisión' }))
-    expect(await screen.findByText(/Incidente de carrera — Largada/)).toBeInTheDocument()
+    // The dismissed incident leaves the list, the map, and the detail.
+    expect(await screen.findByText('Hay 1 incidente descartado oculto.')).toBeInTheDocument()
+    expect(screen.getAllByRole('button', { name: /Largada \d · vuelta 1/ })).toHaveLength(1)
+    expect(screen.queryByRole('button', { name: 'Driver 1 + Driver 2' })).not.toBeInTheDocument()
+    expect(screen.queryByRole('region', { name: 'Eventos del incidente' })).not.toBeInTheDocument()
+
+    // It is still there for a steward who wants to change the decision.
+    await userEvent.selectOptions(within(screen.getByRole('group', { name: 'Filtros' })).getByLabelText('Revisión'), '')
+    await userEvent.click(screen.getByRole('button', { name: 'Driver 1 + Driver 2' }))
+    expect(screen.getByRole('region', { name: 'Eventos del incidente' })).toHaveTextContent('Incidente de carrera — Largada')
     expect(calls.find((c) => c.key === 'PUT /api/rounds/9/incidents/1/review')!.body).toEqual({ outcome: 'racing_incident', note: '' })
   })
 

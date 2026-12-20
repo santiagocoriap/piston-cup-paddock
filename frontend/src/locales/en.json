@@ -1777,6 +1777,9 @@
   },
   "incidents": {
     "title": "Incidents",
+    "notDismissed": "Without dismissed",
+    "hidden_one": "{{count}} dismissed incident is hidden.",
+    "hidden_other": "{{count}} dismissed incidents are hidden.",
     "policy": "One incident groups the collisions that share a car with less than {{seconds}} seconds between them. A contact of two cars comes twice (once for each car) and counts once.",
     "filters": "Filters",
     "driver": "Driver",
@@ -2803,6 +2806,9 @@
     "lapNumber": "Lap {{number}}",
     "lapsCount_one": "{{count}} lap",
     "lapsCount_other": "{{count}} laps",
+    "raceLap": "Race lap",
+    "lappedName_one": "{{name}} (+{{count}} lap)",
+    "lappedName_other": "{{name}} (+{{count}} laps)",
     "onlyRace": "This graph is only for the race.",
     "twoDrivers": "This graph needs 2 drivers with data.",
     "noGrid": "No qualifying data: the start position is not known.",
@@ -2842,11 +2848,11 @@
     },
     "position": {
       "title": "Position by lap",
-      "help": "The order at the line, from the sum of the lap times. Large point: incident. Hollow point: invalid lap."
+      "help": "The order each time the leader completes a lap. A lapped driver stays to the end. Large point: incident. Hollow point: invalid lap."
     },
     "gap": {
       "title": "Gap to the leader",
-      "help": "On each lap, against the leader of that lap. A lapped driver counts only on the laps that the driver completed."
+      "help": "Each time the leader completes a lap. A lapped driver shows the gap at the next time they cross the line."
     },
     "duel": {
       "title": "Duel of 2 drivers",

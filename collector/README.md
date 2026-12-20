@@ -91,7 +91,7 @@ An old incident never restarts a race:
 
 ### The Real Penalty interface (optional)
 
-With this, the collector gets the Real Penalty events at once, and it can give Real Penalty admin commands.
+With this, the collector gets the Real Penalty events at once, it sends each event to the app, and it can give Real Penalty admin commands.
 
 1. In the Real Penalty `settings.ini`, section `[General]`, set `external_interface_udp_port` to a free port, for example `53100`, and set `ADMIN_PSW` to a password. Do not open this port in the router.
 2. In the Real Penalty `ac_settings.ini`, section `[Admin]`, put the Steam ID of the server owner in `GUIDs`.

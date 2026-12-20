@@ -1670,6 +1670,28 @@ def test_real_penalty_events_restart_and_the_countdown_gives_the_red_flag(tmp_pa
     assert pc.event_trigger(dsq)["cause"] == "false_start"
 
 
+def test_each_real_penalty_event_is_stored_and_reaches_the_restarter(tmp_path):
+    settings = pc.Settings(
+        app_url="http://x", key="t", results_dir=None, penalty_dir=None, spool_dir=tmp_path
+    )
+    state = pc.State(tmp_path / "state.sqlite3")
+    seen = []
+
+    class Restarter:
+        def on_real_penalty_event(self, event, now):
+            seen.append(event["type"])
+
+    listener = pc.EventListener(settings, state, "run", restarter=Restarter())
+    stored = []
+    listener.store = lambda kind, data, now: stored.append((kind, data["type"]))
+
+    listener.on_real_penalty_event({"type": "startConfirm"}, 1.0)
+    listener.on_real_penalty_event({"type": "enterPit", "driver": {"carId": 1}}, 2.0)
+
+    assert stored == [("rp_event", "enterPit")]
+    assert seen == ["startConfirm", "enterPit"]
+
+
 def test_the_real_penalty_link_reads_its_settings(tmp_path):
     exe = tmp_path / "ac_penalty.exe"
     settings_ini = tmp_path / "settings.ini"

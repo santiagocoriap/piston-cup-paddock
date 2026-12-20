@@ -61,6 +61,14 @@ class Stint:
 
 
 @dataclass
+class RaceLapPoint:
+    lap: int
+    own_lap: int
+    position: int
+    gap_to_leader_ms: int
+
+
+@dataclass
 class RoundDriver:
     entry_id: int
     driver_id: int
@@ -85,6 +93,10 @@ class RoundDriver:
     defenses: int | None = None
     defenses_won: int | None = None
     battle_seconds: int | None = None
+    # Only for a race: the order on each lap of the leader, and the laps behind the winner of a
+    # driver who took the flag (None for a driver who stopped).
+    race_laps: list[RaceLapPoint] = field(default_factory=list)
+    laps_down: int | None = None
 
 
 @dataclass
@@ -220,6 +232,8 @@ def round_analysis(round_: Round, kind: str) -> RoundAnalysis:
         for info, d in data.drivers
     }
     orders = metrics.lap_order(ordered) if race else {}
+    on_race_lap = metrics.race_laps(ordered) if race else {}
+    behind = metrics.laps_down(ordered) if race else {}
     entries = {e.id: e for e in round_.season.entries.all()}
     drivers = []
     for info, laps in data.drivers:
@@ -263,6 +277,11 @@ def round_analysis(round_: Round, kind: str) -> RoundAnalysis:
                 battle=metrics.battle_share(order) if race else None,
                 laps=points,
                 stints=_stints(rows, data.clean_rules) if race else [],
+                race_laps=[
+                    RaceLapPoint(r.lap, r.own_lap, r.position, r.gap_to_leader_ms)
+                    for r in on_race_lap.get(info.entry_id, [])
+                ],
+                laps_down=behind.get(info.entry_id),
             )
         )
     analysis = RoundAnalysis(

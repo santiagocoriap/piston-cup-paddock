@@ -13,7 +13,13 @@ type Incident = components['schemas']['IncidentOut']
 type Outcome = 'open' | 'no_action' | 'racing_incident' | 'penalty'
 
 type Filters = { driver: string; attempt: string; lap: string; kind: string; minSpeed: number; outcome: string }
-const NO_FILTERS: Filters = { driver: '', attempt: '', lap: '', kind: '', minSpeed: 0, outcome: '' }
+// By default, an incident that a steward dismissed (no penalty) leaves the list and the map.
+const NOT_DISMISSED = 'not_dismissed'
+const DISMISSED = ['no_action', 'racing_incident']
+const NO_FILTERS: Filters = { driver: '', attempt: '', lap: '', kind: '', minSpeed: 0, outcome: NOT_DISMISSED }
+const outcomeOf = (incident: Incident) => incident.review?.outcome ?? 'open'
+const matches = (incident: Incident, wanted: string) =>
+  !wanted || (wanted === NOT_DISMISSED ? !DISMISSED.includes(outcomeOf(incident)) : outcomeOf(incident) === wanted)
 
 /** Incidents from the collector events. Without events, the tab says why it is empty. */
 export function IncidentsSection({ roundId }: { roundId: number }) {
@@ -49,9 +55,10 @@ export function IncidentsSection({ roundId }: { roundId: number }) {
       (!filters.lap || String(i.lap) === filters.lap) &&
       (!filters.kind || i.kind === filters.kind) &&
       i.max_speed >= filters.minSpeed &&
-      (!filters.outcome || (i.review?.outcome ?? 'open') === filters.outcome),
+      matches(i, filters.outcome),
   )
-  const current = data.incidents.find((i) => i.key === selected) ?? null
+  const current = shown.find((i) => i.key === selected) ?? null
+  const hidden = filters.outcome === NOT_DISMISSED ? data.incidents.filter((i) => !matches(i, NOT_DISMISSED)).length : 0
   const set = (name: keyof Filters, value: string) =>
     setFilters((old) => ({ ...old, [name]: name === 'minSpeed' ? Number(value) : value }))
 
@@ -106,6 +113,7 @@ export function IncidentsSection({ roundId }: { roundId: number }) {
         <label>
           {t('incidents.outcomeLabel')}
           <select value={filters.outcome} onChange={(e) => set('outcome', e.target.value)}>
+            <option value={NOT_DISMISSED}>{t('incidents.notDismissed')}</option>
             <option value="">{t('incidents.all')}</option>
             {(['open', 'no_action', 'racing_incident', 'penalty'] as const).map((o) => (
               <option key={o} value={o}>
@@ -128,6 +136,7 @@ export function IncidentsSection({ roundId }: { roundId: number }) {
           }}
         />
       )}
+      {hidden > 0 && <p className="muted">{t('incidents.hidden', { count: hidden })}</p>}
       <ul className="incident-list">
         {shown.map((incident) => (
           <li key={incident.key} className={data.can_review ? 'with-mark' : undefined}>

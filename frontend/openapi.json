@@ -23215,6 +23215,34 @@
         "title": "OvertakeOut",
         "type": "object"
       },
+      "RaceLapOut": {
+        "properties": {
+          "lap": {
+            "title": "Lap",
+            "type": "integer"
+          },
+          "own_lap": {
+            "title": "Own Lap",
+            "type": "integer"
+          },
+          "position": {
+            "title": "Position",
+            "type": "integer"
+          },
+          "gap_to_leader_ms": {
+            "title": "Gap To Leader Ms",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "lap",
+          "own_lap",
+          "position",
+          "gap_to_leader_ms"
+        ],
+        "title": "RaceLapOut",
+        "type": "object"
+      },
       "RoundAnalysisOut": {
         "properties": {
           "session": {
@@ -23415,6 +23443,24 @@
             "title": "Stints",
             "type": "array"
           },
+          "race_laps": {
+            "items": {
+              "$ref": "#/components/schemas/RaceLapOut"
+            },
+            "title": "Race Laps",
+            "type": "array"
+          },
+          "laps_down": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Laps Down"
+          },
           "overtakes": {
             "anyOf": [
               {
@@ -23510,6 +23556,8 @@
           "battle",
           "laps",
           "stints",
+          "race_laps",
+          "laps_down",
           "overtakes",
           "overtaken",
           "attacks",
