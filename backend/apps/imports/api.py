@@ -194,6 +194,18 @@ class PlannedPenaltyOut(Schema):
     already: bool
 
 
+class PlannedDifferenceOut(Schema):
+    kind: str
+    guid: str
+    name: str
+    driver_name: str | None
+    penalty: str
+    cause: str
+    seconds: int
+    in_live: bool
+    in_log: bool
+
+
 class PlannedLapOut(Schema):
     guid: str
     name: str
@@ -221,6 +233,8 @@ class PenaltyLogsOut(Schema):
     ignored_penalties: int
     invalid_laps: list[PlannedLapOut]
     warnings: list[str]
+    source: str
+    differences: list[PlannedDifferenceOut]
 
 
 class ApplyLogsIn(Schema):

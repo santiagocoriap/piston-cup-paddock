@@ -5631,6 +5631,31 @@ export interface components {
             invalid_laps: components["schemas"]["PlannedLapOut"][];
             /** Warnings */
             warnings: string[];
+            /** Source */
+            source: string;
+            /** Differences */
+            differences: components["schemas"]["PlannedDifferenceOut"][];
+        };
+        /** PlannedDifferenceOut */
+        PlannedDifferenceOut: {
+            /** Kind */
+            kind: string;
+            /** Guid */
+            guid: string;
+            /** Name */
+            name: string;
+            /** Driver Name */
+            driver_name: string | null;
+            /** Penalty */
+            penalty: string;
+            /** Cause */
+            cause: string;
+            /** Seconds */
+            seconds: number;
+            /** In Live */
+            in_live: boolean;
+            /** In Log */
+            in_log: boolean;
         };
         /** PlannedLapOut */
         PlannedLapOut: {

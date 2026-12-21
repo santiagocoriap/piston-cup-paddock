@@ -1489,8 +1489,22 @@
     "warnings": {
       "some_restarts_recorded": "Ya hay reinicios cargados a mano. Solo se agregan los que faltan.",
       "more_restarts_than_logs": "Hay más reinicios cargados que logs abandonados.",
-      "unmatched_drivers": "Algunos pilotos no tienen Steam GUID. Sus sanciones no se pueden importar."
+      "unmatched_drivers": "Algunos pilotos no tienen Steam GUID. Sus sanciones no se pueden importar.",
+      "live_log_differs": "Los eventos en vivo y el log no coinciden. Revisá las diferencias de abajo antes de aplicar."
     },
+    "source": {
+      "live": "Las sanciones vienen de los eventos en vivo de Real Penalty. El log solo las verifica.",
+      "log": "Las sanciones vienen del log de Real Penalty. El colector no tenía los eventos en vivo desde el inicio de esta carrera."
+    },
+    "differences": "Diferencias entre los eventos en vivo y el log",
+    "differenceKind": {
+      "new": "Sanción dada",
+      "taken": "Sanción cumplida",
+      "time": "Segundos al tiempo final",
+      "dsq": "Descalificación"
+    },
+    "onlyLive": "Solo en los eventos en vivo",
+    "onlyLog": "Solo en el log",
     "timeHint": "Revisá que el archivo de AC no incluya ya estos segundos.",
     "apply": "Aplicar los logs",
     "applied": "Logs aplicados."

@@ -15816,6 +15816,17 @@
             },
             "title": "Warnings",
             "type": "array"
+          },
+          "source": {
+            "title": "Source",
+            "type": "string"
+          },
+          "differences": {
+            "items": {
+              "$ref": "#/components/schemas/PlannedDifferenceOut"
+            },
+            "title": "Differences",
+            "type": "array"
           }
         },
         "required": [
@@ -15827,9 +15838,71 @@
           "penalties",
           "ignored_penalties",
           "invalid_laps",
-          "warnings"
+          "warnings",
+          "source",
+          "differences"
         ],
         "title": "PenaltyLogsOut",
+        "type": "object"
+      },
+      "PlannedDifferenceOut": {
+        "properties": {
+          "kind": {
+            "title": "Kind",
+            "type": "string"
+          },
+          "guid": {
+            "title": "Guid",
+            "type": "string"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "driver_name": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Driver Name"
+          },
+          "penalty": {
+            "title": "Penalty",
+            "type": "string"
+          },
+          "cause": {
+            "title": "Cause",
+            "type": "string"
+          },
+          "seconds": {
+            "title": "Seconds",
+            "type": "integer"
+          },
+          "in_live": {
+            "title": "In Live",
+            "type": "boolean"
+          },
+          "in_log": {
+            "title": "In Log",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "kind",
+          "guid",
+          "name",
+          "driver_name",
+          "penalty",
+          "cause",
+          "seconds",
+          "in_live",
+          "in_log"
+        ],
+        "title": "PlannedDifferenceOut",
         "type": "object"
       },
       "PlannedLapOut": {

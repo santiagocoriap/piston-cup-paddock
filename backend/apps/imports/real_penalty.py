@@ -164,6 +164,8 @@ def parse(text: str) -> PenaltyLog:
             kind = "entered" if event == "Pit lane entered" else "left"
             log.pits.append(PitEvent(kind, guid, _int(values.get("lap") or values.get("Lap")), at))
         elif event in ("Cutting", "Cutting Warning") and guid:
+            if values.get("Cutting warning", "").startswith("0/"):
+                continue  # The count goes back to 0 when the penalty comes. It is not a cut.
             log.cuts[guid] = log.cuts.get(guid, 0) + 1
             lap = _int(values.get("Lap") or values.get("lap"))
             if lap is not None:
@@ -189,9 +191,13 @@ class PenaltyPlan:
 
 
 def plan_penalties(log: PenaltyLog) -> PenaltyPlan:
+    return plan_list(log.penalties)
+
+
+def plan_list(penalties: list[LogPenalty]) -> PenaltyPlan:
     plan = PenaltyPlan()
-    taken = {(p.guid, p.penalty_id) for p in log.penalties if p.kind == "taken"}
-    for item in log.penalties:
+    taken = {(p.guid, p.penalty_id) for p in penalties if p.kind == "taken"}
+    for item in penalties:
         if item.kind == "new":
             (plan.served if (item.guid, item.penalty_id) in taken else plan.not_served).append(item)
         elif item.kind == "time":

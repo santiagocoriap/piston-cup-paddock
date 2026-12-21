@@ -18,10 +18,29 @@ const logs = {
   penalties: [penalty('a', 'served'), penalty('b', 'time', { seconds: 20, penalty: '' }), penalty('c', 'not_served')],
   ignored_penalties: 15,
   invalid_laps: [{ guid: 'g', name: 'Driver 05', lap_time_ms: 336531, lap_id: 7 }],
-  warnings: [],
+  warnings: [], source: 'log', differences: [],
 }
 
 describe('PenaltyLogsSection', () => {
+  it('says that the penalties are live and lists what the log does not match', async () => {
+    mockApi({
+      'GET /api/rounds/9/penalty-logs': () =>
+        json(200, {
+          ...logs,
+          source: 'live',
+          warnings: ['live_log_differs'],
+          differences: [
+            { kind: 'taken', guid: 'g', name: 'Driver 03', driver_name: 'D2', penalty: 'Stop & go 5 seconds', cause: '', seconds: 0, in_live: false, in_log: true },
+          ],
+        }),
+    })
+    renderPage(<PenaltyLogsSection roundId={9} onApplied={vi.fn()} />, { path: '/rounds/:roundId', url: '/rounds/9' })
+    expect(await screen.findByText(/vienen de los eventos en vivo/)).toBeInTheDocument()
+    expect(screen.getByText(/no coinciden/)).toBeInTheDocument()
+    expect(screen.getByText('Solo en el log')).toBeInTheDocument()
+    expect(screen.getByText(/Sanción cumplida/)).toBeInTheDocument()
+  })
+
   it('shows the new restarts, the penalties, and applies the chosen ones', async () => {
     const calls = mockApi({
       'GET /api/rounds/9/penalty-logs': () => json(200, logs),

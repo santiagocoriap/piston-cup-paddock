@@ -1,11 +1,14 @@
 """Import the real race night: the AC files first, then all Real Penalty logs."""
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 
 from apps.catalog.models import Car, Track, TrackLayout
+from apps.collectors.models import CollectorEvent
+from apps.collectors.services import create_token
 from apps.competition.models import Attempt, Round, SeasonEntry
 from apps.identity.models import DriverProfile
 from apps.imports.models import ImportedLap
@@ -168,3 +171,82 @@ def test_restarts_recorded_by_hand_are_not_added_again(admin, round_):
 
 def test_driver_cannot_upload_logs(api, driver_user, round_):
     assert upload_logs(api(driver_user), round_).status_code == 403
+
+
+def live_events(round_, user, *, taken=True, new_session=True):
+    """The Real Penalty events of the final race of the sample night: Driver 03 gets a stop and
+    go 5 seconds for speed on lap 4 and serves it, as the log says."""
+    token, _ = create_token(round_.season.championship, "AC", user)
+    start = datetime(2026, 10, 11, 22, 27, 31, tzinfo=UTC)
+    driver = {"carId": 2, "guid": GUIDS[1], "name": "Driver 03"}
+    penalty = {"id": 1, "code": "sg5"}
+    rows = [("session_started", {"type": 3}, 0)]
+    if new_session:
+        rows.append(("rp_event", {"type": "newSession"}, 1))
+    rows += [("lap_completed", {"guid": GUIDS[1], "car_id": 2}, 100 * n) for n in (1, 2, 3)]
+    rows.append(
+        (
+            "rp_event",
+            {"type": "newPenalty", "penalty": {**penalty, "cause": "speed"}, "driver": driver},
+            400,
+        )
+    )
+    if taken:
+        rows.append(
+            ("rp_event", {"type": "penaltyTaken", "penalty": penalty, "driver": driver}, 450)
+        )
+    for seq, (kind, data, seconds) in enumerate(rows):
+        CollectorEvent.objects.create(
+            token=token,
+            run_id="r",
+            seq=seq,
+            kind=kind,
+            occurred_at=start + timedelta(seconds=seconds),
+            data=data,
+        )
+
+
+def test_live_penalties_match_the_log_and_keep_its_keys(admin, raced, champ_admin):
+    from_log = upload_logs(admin, raced).json()
+    assert from_log["source"] == "log"
+    live_events(raced, champ_admin)
+    data = admin.get(f"/rounds/{raced.id}/penalty-logs").json()
+    assert data["source"] == "live"
+    assert data["differences"] == []
+    assert data["warnings"] == from_log["warnings"]
+    served = [p for p in data["penalties"] if p["kind"] == "served"]
+    assert [(p["driver_name"], p["penalty"], p["cause"], p["lap"]) for p in served] == [
+        ("D2", "Stop & go 5 seconds", "speed", 4)
+    ]
+    # The same key as from the log: a penalty imported from the log does not come again.
+    assert [p["key"] for p in served] == [
+        p["key"] for p in from_log["penalties"] if p["kind"] == "served"
+    ]
+
+
+def test_a_difference_between_live_and_log_is_a_warning(admin, raced, champ_admin):
+    upload_logs(admin, raced)
+    live_events(raced, champ_admin, taken=False)
+    data = admin.get(f"/rounds/{raced.id}/penalty-logs").json()
+    assert data["source"] == "live"
+    assert "live_log_differs" in data["warnings"]
+    assert [(d["kind"], d["in_live"], d["in_log"]) for d in data["differences"]] == [
+        ("taken", False, True)
+    ]
+    # The live events show the stop and go as not served: the admin decides.
+    assert [p["kind"] for p in data["penalties"]] == ["not_served"]
+
+
+def test_without_the_start_of_the_link_the_log_is_the_source(admin, raced, champ_admin):
+    live_events(raced, champ_admin, new_session=False)
+    data = upload_logs(admin, raced).json()
+    assert data["source"] == "log"
+    assert data["differences"] == []
+
+
+def test_live_penalties_work_before_the_log_arrives(admin, raced, champ_admin):
+    live_events(raced, champ_admin)
+    data = admin.get(f"/rounds/{raced.id}/penalty-logs").json()
+    assert data["source"] == "live"
+    assert data["final_log"] is None
+    assert [p["kind"] for p in data["penalties"]] == ["served"]

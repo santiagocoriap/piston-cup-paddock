@@ -1489,8 +1489,22 @@
     "warnings": {
       "some_restarts_recorded": "Some restarts are already recorded by hand. Only the missing ones are added.",
       "more_restarts_than_logs": "There are more recorded restarts than abandoned logs.",
-      "unmatched_drivers": "Some drivers have no Steam GUID. Their penalties cannot be imported."
+      "unmatched_drivers": "Some drivers have no Steam GUID. Their penalties cannot be imported.",
+      "live_log_differs": "The live events and the log do not match. Check the differences below before you apply."
     },
+    "source": {
+      "live": "The penalties come from the live Real Penalty events. The log only checks them.",
+      "log": "The penalties come from the Real Penalty log. The collector had no live events from the start of this race."
+    },
+    "differences": "Differences between the live events and the log",
+    "differenceKind": {
+      "new": "Penalty given",
+      "taken": "Penalty served",
+      "time": "Seconds to the final time",
+      "dsq": "Disqualification"
+    },
+    "onlyLive": "Only in the live events",
+    "onlyLog": "Only in the log",
     "timeHint": "Check that the AC file does not already include these seconds.",
     "apply": "Apply the logs",
     "applied": "The logs are applied."

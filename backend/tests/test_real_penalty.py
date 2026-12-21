@@ -65,3 +65,16 @@ def test_a_cut_warning_has_its_lap():
     )
     assert log.cuts == {"76561198400388076": 1}
     assert log.cut_laps == [("76561198400388076", 1)]
+
+
+def test_the_reset_to_zero_after_a_penalty_is_not_a_cut():
+    log = parse(
+        "2026-12-20 18:42:28.7: Type: 3\n"
+        "2026-12-20 18:44:41.1: Cutting Warning - Car ID: 1 - Name: A - GUID: 76561198400388076"
+        " - Lap: 1 - Norm.pos.: 0.71 - Cutting warning: 3/3\n"
+        "2026-12-20 18:45:39.1: Cutting Warning - Car ID: 1 - Name: A - GUID: 76561198400388076"
+        " - Lap: 2 - Norm.pos.: 0.17 - Cutting warning: 0/3\n"
+        "2026-12-20 19:13:24.6: End session\n"
+    )
+    assert log.cuts == {"76561198400388076": 1}
+    assert log.cut_laps == [("76561198400388076", 1)]

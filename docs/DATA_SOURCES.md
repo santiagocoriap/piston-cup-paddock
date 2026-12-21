@@ -39,6 +39,7 @@ This document shows which data each source gives, and the gaps. A ticket must no
 | Lap validity (cuts) | Real Penalty log: `Cutting`, `Cutting Warning`, `Invalid Qualify Lap` | `Laps[].Cuts` is 0 in all samples. Real Penalty records the cuts instead |
 | Collisions | Result file: `Events[]` with `COLLISION_WITH_CAR` and `COLLISION_WITH_ENV` | Has car, other car, impact speed, and position. Has no time and no lap |
 | Penalties | Real Penalty log: `New penalty`, `Penalty Taken`, `Penalty wrong taken`, `Seconds penalty to final time`, DSQ summary | The result file has no penalty field |
+| Penalties, live | Real Penalty interface events kept by the collector as `rp_event`: `newPenalty`, `penaltyTaken`, `endRace` (the seconds to the final time), `dsq` | The app shows these when the collector had the events from the start of the race, and checks them against the log. The events have no lap (the app counts it from the lap events) and no event for `Penalty wrong taken` |
 | Pit stops and tyre change | Real Penalty log: `Pit lane entered`, `Pit lane left` with tyres, `Car refuelled` | |
 | Race finish status (DNF) | Manual input | No field shows a DNF. A car with fewer laps can be a lapped car or a DNF |
 | DNS | Result file | An entry with no laps did not start |

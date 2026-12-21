@@ -8,6 +8,9 @@ The rules come from the real race night in samples/:
 - A penalty with a serve line was served in the race and does not change the result.
 - "Seconds penalty to final time" adds time to the total time.
 - An invalid qualifying lap from the log marks the same lap of the qualifying file as invalid.
+- The penalties come from the live events of Real Penalty when the collector had them from the
+  start of the race. Then the log only checks them: any difference is a warning, and the
+  automatic import waits for an admin. Without live events, the log is the source.
 """
 
 import hashlib
@@ -29,7 +32,7 @@ from apps.results.services import add_penalty
 from apps.rules.scoring import PenaltyKind, ResultError
 
 from .models import ImportedLap, PenaltyLogFile, ResultImport
-from .real_penalty import LogPenalty, PenaltyLog, PenaltyLogError, parse, plan_penalties
+from .real_penalty import LogPenalty, PenaltyLog, PenaltyLogError, parse, plan_list
 
 MAX_BYTES = 2 * 1024 * 1024
 
@@ -94,6 +97,21 @@ class PlannedLap:
 
 
 @dataclass
+class PlannedDifference:
+    """A penalty that only one of the two sources has."""
+
+    kind: str  # "new", "taken", "time", or "dsq"
+    guid: str
+    name: str
+    driver_name: str | None
+    penalty: str
+    cause: str
+    seconds: int
+    in_live: bool
+    in_log: bool
+
+
+@dataclass
 class PenaltyPreview:
     logs: int
     final_log: str | None
@@ -103,6 +121,8 @@ class PenaltyPreview:
     ignored_penalties: int = 0  # Penalties of abandoned starts.
     invalid_laps: list[PlannedLap] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    source: str = "log"  # "live" when the penalties come from the Real Penalty events.
+    differences: list[PlannedDifference] = field(default_factory=list)
 
 
 def _entries_by_guid(round_: Round) -> dict[str, object]:
@@ -128,7 +148,51 @@ def _planned(item: LogPenalty, kind: str, sha: str, entries, known: set[str]) ->
     )
 
 
+def _signature(items: list[LogPenalty]) -> dict[tuple, LogPenalty]:
+    """What to compare in a penalty. The log has lines that the events do not have (a penalty
+    taken the wrong way, the lap, the tyres), so only these four kinds count."""
+    found: dict[tuple, LogPenalty] = {}
+    for item in items:
+        if item.kind == "new":
+            found[("new", item.guid, item.penalty_id, item.cause.lower())] = item
+        elif item.kind == "taken":
+            found[("taken", item.guid, item.penalty_id)] = item
+        elif item.kind == "time":
+            found[("time", item.guid, str(item.seconds))] = item
+        elif item.kind == "dsq":
+            found[("dsq", item.guid)] = item
+    return found
+
+
+def _differences(
+    live: list[LogPenalty], from_log: list[LogPenalty], entries
+) -> list[PlannedDifference]:
+    mine, theirs = _signature(live), _signature(from_log)
+    found = []
+    for key in sorted(set(mine) | set(theirs), key=str):
+        if key in mine and key in theirs:
+            continue
+        item = mine.get(key) or theirs[key]
+        entry = entries.get(item.guid)
+        found.append(
+            PlannedDifference(
+                kind=item.kind,
+                guid=item.guid,
+                name=item.name,
+                driver_name=entry.driver.display_name if entry else None,
+                penalty=item.penalty,
+                cause=item.cause,
+                seconds=item.seconds,
+                in_live=key in mine,
+                in_log=key in theirs,
+            )
+        )
+    return found
+
+
 def preview(round_: Round) -> PenaltyPreview:
+    from apps.collectors.live_penalties import live_race_penalties
+
     files = list(round_.penalty_logs.order_by("started_at"))
     parsed = {f.id: read_log(f) for f in files}
     races = [f for f in files if f.session_type == "race"]
@@ -155,9 +219,20 @@ def preview(round_: Round) -> PenaltyPreview:
             "external_id", flat=True
         )
     )
-    if races:
-        final = races[-1]
-        plan = plan_penalties(parsed[final.id])
+    live = live_race_penalties(round_)
+    final = races[-1] if races else None
+    if live is not None:
+        result.source = "live"
+        if final is not None:
+            result.differences = _differences(live, parsed[final.id].penalties, entries)
+            if result.differences:
+                result.warnings.append("live_log_differs")
+    chosen_items = live if live is not None else (parsed[final.id].penalties if final else None)
+    if chosen_items is not None:
+        # The key stays the same as when the log was the source, so a penalty that was imported
+        # from the log does not come again. Without a log, the live penalties have their own key.
+        sha = final.sha256 if final else "live"
+        plan = plan_list(chosen_items)
         for kind, items in (
             ("served", plan.served),
             ("time", plan.time),
@@ -165,7 +240,7 @@ def preview(round_: Round) -> PenaltyPreview:
             ("not_served", plan.not_served),
         ):
             for item in items:
-                result.penalties.append(_planned(item, kind, final.sha256, entries, known))
+                result.penalties.append(_planned(item, kind, sha, entries, known))
         result.ignored_penalties = sum(len(parsed[f.id].penalties) for f in abandoned)
         if any(p.entry_id is None for p in result.penalties):
             result.warnings.append("unmatched_drivers")

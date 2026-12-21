@@ -99,11 +99,28 @@ function LogsPreview({
   return (
     <section className="preview" aria-label={t('penaltyLogs.title')}>
       {data.final_log && <p>{t('penaltyLogs.final', { file: data.final_log })}</p>}
+      <p className="muted">{t(`penaltyLogs.source.${data.source}`)}</p>
       {data.warnings.map((warning) => (
         <p key={warning} className="warning">
           {t(`penaltyLogs.warnings.${warning}`)}
         </p>
       ))}
+      {data.differences.length > 0 && (
+        <>
+          <h5>{t('penaltyLogs.differences')}</h5>
+          <ul className="list">
+            {data.differences.map((item, index) => (
+              <li key={`${item.kind}-${item.guid}-${index}`}>
+                <strong>{item.driver_name ?? item.name}</strong>: {t(`penaltyLogs.differenceKind.${item.kind}`)}
+                {item.penalty && ` · ${item.penalty}`}
+                {item.cause && ` (${item.cause})`}
+                {item.kind === 'time' && ` · ${t('penaltyLogs.seconds', { count: item.seconds })}`}{' '}
+                <span className="badge">{item.in_live ? t('penaltyLogs.onlyLive') : t('penaltyLogs.onlyLog')}</span>
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
       <p>
         {t('penaltyLogs.starts', { count: data.starts.length })} ·{' '}
         {t('penaltyLogs.existing', { count: data.existing_restarts })}
